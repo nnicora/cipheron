@@ -126,6 +126,8 @@ func TestServerVerificationRefusalsAreIdentityErrors(t *testing.T) {
 	ca := cipherontest.NewCA(t, "ca")
 	base := cipherontest.ClientTLS(t, ca, "spiffe://prod.example.org/a", ca.Pool)
 	no := errors.New("no")
+	// A connection that holds the TLS policy (tlspolicy.go), whose check runs before the server's verification.
+	policyState := tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.X25519MLKEM768}
 
 	vc := base.Clone()
 	vc.VerifyConnection = func(tls.ConnectionState) error { return no }
@@ -133,7 +135,7 @@ func TestServerVerificationRefusalsAreIdentityErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := got.VerifyConnection(tls.ConnectionState{}); !isIdentityError(err) || !errors.Is(err, no) {
+	if err := got.VerifyConnection(policyState); !isIdentityError(err) || !errors.Is(err, no) {
 		t.Errorf("VerifyConnection's refusal: %v", err)
 	}
 	vp := base.Clone()
@@ -147,7 +149,7 @@ func TestServerVerificationRefusalsAreIdentityErrors(t *testing.T) {
 	if got, err = clientTLS(base, "spiffe://prod.example.org/cipheron"); err != nil {
 		t.Fatal(err)
 	}
-	if err := got.VerifyConnection(tls.ConnectionState{}); !isIdentityError(err) {
+	if err := got.VerifyConnection(policyState); !isIdentityError(err) {
 		t.Errorf("the SPIFFE check's refusal: %v", err)
 	}
 	if !isIdentityError(&tls.CertificateVerificationError{Err: no}) || isIdentityError(no) {

@@ -9,10 +9,13 @@ import java.security.Principal;
 import java.security.PrivateKey;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateParsingException;
+import java.security.cert.TrustAnchor;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.TrustManager;
@@ -21,7 +24,8 @@ import javax.net.ssl.X509ExtendedKeyManager;
 import javax.net.ssl.X509ExtendedTrustManager;
 
 /**
- * The network path's mutual TLS: TLS 1.3, this client's certificate, and the server checked against the configured
+ * The network path's mutual TLS: TLS 1.3 with the post-quantum hybrid X25519MLKEM768 only ({@link TlsPolicy}), this
+ * client's certificate, and the server checked against the configured
  * CAs only — never the system's roots — by its host name, or by its SPIFFE id (exactly one URI SAN, equal to it).
  * A server that does not check is an identity failure: the waiting calls fail at once
  * ({@code internal/client/options.go}, {@code tlsfiles.go}).
@@ -47,6 +51,7 @@ final class Tls {
         private void load() throws GeneralSecurityException {
             try {
                 List<X509Certificate> c = Pem.certificates(Files.readAllBytes(certFile));
+                RsaFloor.checkOwn(certFile, c);
                 PrivateKey k = Pem.privateKey(Files.readAllBytes(keyFile));
                 synchronized (mu) {
                     chain = c.toArray(new X509Certificate[0]);
@@ -109,12 +114,14 @@ final class Tls {
 
     /**
      * The server check: PKIX against the configured CAs only, then the host name (gRPC asks the engine for HTTPS
-     * endpoint identification) or the SPIFFE id; a failure is recorded as the identity refusal.
+     * endpoint identification) or the SPIFFE id, then the RSA floor of the chain it verified ({@link RsaFloor}); a
+     * failure is recorded as the identity refusal.
      */
     static final class ServerTrust extends X509ExtendedTrustManager {
         private final X509ExtendedTrustManager pkix;
         private final String spiffeId;
         private final IdentityState id;
+        private final Set<TrustAnchor> anchors = new LinkedHashSet<>(); // the CA file's order
 
         ServerTrust(Collection<X509Certificate> cas, String spiffeId, IdentityState id) throws GeneralSecurityException {
             KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
@@ -126,6 +133,7 @@ final class Tls {
             int i = 0;
             for (X509Certificate ca : cas) {
                 ks.setCertificateEntry("ca" + i++, ca);
+                anchors.add(new TrustAnchor(ca, null));
             }
             TrustManagerFactory tmf = TrustManagerFactory.getInstance("PKIX");
             tmf.init(ks);
@@ -153,6 +161,7 @@ final class Tls {
                     pkix.checkServerTrusted(chain, authType);
                     checkSpiffe(chain[0]);
                 }
+                RsaFloor.checkServer(chain, anchors);
                 id.clear();
             } catch (CertificateException e) {
                 id.failed(e);

@@ -5,7 +5,7 @@ package client
 // review5_test.go — the regression tests of the client review's findings: Verify tells a key it does not know from
 // a signature that does not verify (B); Close is idempotent, refuses calls, and never lets a request be signed
 // with a wiped key (C); options (D); the pins directory is read whole or not at all (E); no redirect is followed
-// (F); TLS 1.3 unless the caller says otherwise (G); the reconnect hurry is bounded (H); HTTP statuses (J); the
+// (F); TLS 1.3 with X25519MLKEM768 whatever the caller says (G); the reconnect hurry is bounded (H); HTTP statuses (J); the
 // HTTP pool and the gRPC dial parameters (N, O).
 
 import (
@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -843,10 +844,12 @@ func TestHTTPNeverFollowsARedirect(t *testing.T) {
 	}
 }
 
-// TestTLSFloor (finding G): the configuration the library builds from files requires TLS 1.3; a caller's
-// configuration that says nothing gets TLS 1.3, and one that says TLS 1.2 keeps it. A client at the default does not
-// talk to a TLS 1.2 server at all.
-func TestTLSFloor(t *testing.T) {
+// TestTLSPolicy: every connection to cipheron's network listener is TLS 1.3 only with X25519MLKEM768 required,
+// whatever the configuration asked for (owner decision 2026-12-05). The configuration from files, and a caller's own
+// that asks for TLS 1.2 and classical groups, are both replaced on the client's clone (the caller's is not written);
+// a server that speaks only TLS 1.2, or TLS 1.3 with classical key exchanges only, is never sent a request, and a
+// server that speaks the policy is reached over the hybrid.
+func TestTLSPolicy(t *testing.T) {
 	dir := t.TempDir()
 	ca := cipherontest.NewCA(t, "ca")
 	leaf := ca.Client(t, "spiffe://prod.example.org/app")
@@ -860,59 +863,90 @@ func TestTLSFloor(t *testing.T) {
 	if cfg.MinVersion != tls.VersionTLS13 {
 		t.Fatalf("TLSFromFiles: MinVersion %#x, want TLS 1.3", cfg.MinVersion)
 	}
+	holds := func(c *tls.Config) bool {
+		return c.MinVersion == tls.VersionTLS13 && c.MaxVersion == tls.VersionTLS13 && c.CipherSuites == nil &&
+			slices.Equal(c.CurvePreferences, []tls.CurveID{tls.X25519MLKEM768}) && c.VerifyConnection != nil
+	}
 	_, key := keyPair(t)
 	p, err := resolve("cipheron.prod.svc:8443", []Option{WithTLSFiles(cert, keyFile, caFile), WithRequestKey(key)})
-	if err != nil || p.tls.MinVersion != tls.VersionTLS13 {
-		t.Fatalf("WithTLSFiles: %v", err)
+	if err != nil || !holds(p.tls) {
+		t.Fatalf("WithTLSFiles: %v; the configuration does not hold the TLS policy", err)
 	}
-	for name, tc := range map[string]struct{ given, want uint16 }{
-		"unset":   {0, tls.VersionTLS13},
-		"TLS 1.2": {tls.VersionTLS12, tls.VersionTLS12},
-		"TLS 1.3": {tls.VersionTLS13, tls.VersionTLS13},
-	} {
+	for _, given := range []uint16{0, tls.VersionTLS12, tls.VersionTLS13} {
 		own := cipherontest.ClientTLS(t, ca, "spiffe://prod.example.org/app", ca.Pool)
-		own.MinVersion = tc.given
+		own.MinVersion, own.MaxVersion = given, given
+		own.CurvePreferences = []tls.CurveID{tls.CurveP256}
 		got, err := clientTLS(own, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.MinVersion != tc.want {
-			t.Errorf("a configuration with MinVersion %s: %#x, want %#x", name, got.MinVersion, tc.want)
+		if !holds(got) {
+			t.Errorf("a configuration with MinVersion/MaxVersion %#x and P-256 only: not held to the policy: %#x-%#x %v",
+				given, got.MinVersion, got.MaxVersion, got.CurvePreferences)
 		}
-		if own.MinVersion != tc.given {
-			t.Errorf("%s: the caller's configuration was changed", name)
+		if own.MinVersion != given || own.MaxVersion != given || !slices.Equal(own.CurvePreferences, []tls.CurveID{tls.CurveP256}) {
+			t.Errorf("%#x: the caller's configuration was changed", given)
+		}
+	}
+	if err := checkTLSPolicy(tls.ConnectionState{Version: tls.VersionTLS12, CurveID: tls.X25519MLKEM768}); err == nil {
+		t.Error("checkTLSPolicy admitted TLS 1.2")
+	}
+	if err := checkTLSPolicy(tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.X25519}); err == nil {
+		t.Error("checkTLSPolicy admitted a classical key exchange")
+	}
+
+	// End to end, with a caller's configuration asking for TLS 1.2 and classical groups.
+	const serverID = "spiffe://prod.example.org/cipheron"
+	lax := cipherontest.ClientTLS(t, ca, "spiffe://prod.example.org/app", ca.Pool)
+	lax.MinVersion, lax.CurvePreferences = tls.VersionTLS12, []tls.CurveID{tls.CurveP256, tls.X25519}
+	for name, configure := range map[string]func(*tls.Config){
+		"a TLS 1.2-only server": func(c *tls.Config) { c.MinVersion, c.MaxVersion = tls.VersionTLS12, tls.VersionTLS12 },
+		"a classical-only TLS 1.3 server": func(c *tls.Config) {
+			c.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256}
+		},
+	} {
+		fake := cipherontest.New(t, "credentials")
+		fake.RequireRequestKey("credentials", publicOf(t, key))
+		addr := fake.ServeTLSConfig(t, ca.Server(t, serverID), ca, configure)
+		c, err := DialGRPC(addr, WithTLS(lax), WithRequestKey(key), WithServerSPIFFEID(serverID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		short, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		_, err = c.Encrypt(short, "credentials", []byte("x"))
+		cancel()
+		_ = c.Close()
+		if err == nil || fake.PublicKeyCalls() != 0 {
+			t.Fatalf("%s: %v, %d requests reached the server", name, err, fake.PublicKeyCalls())
 		}
 	}
 
-	// End to end: a server that speaks TLS 1.2 at most. The default client never completes a handshake with it
-	// (no request reaches it); a client whose configuration asks for TLS 1.2 is served.
-	const serverID = "spiffe://prod.example.org/cipheron"
 	fake := cipherontest.New(t, "credentials")
 	fake.RequireRequestKey("credentials", publicOf(t, key))
-	addr := fake.ServeTLSConfig(t, ca.Server(t, serverID), ca, func(c *tls.Config) { c.MaxVersion = tls.VersionTLS12 })
-	unset := cipherontest.ClientTLS(t, ca, "spiffe://prod.example.org/app", ca.Pool)
-	unset.MinVersion = 0
-	strict, err := DialGRPC(addr, WithTLS(unset), WithRequestKey(key), WithServerSPIFFEID(serverID))
+	seen := make(chan tls.ConnectionState, 4)
+	addr := fake.ServeTLSConfig(t, ca.Server(t, serverID), ca, func(c *tls.Config) {
+		c.MinVersion, c.MaxVersion, c.CurvePreferences = tls.VersionTLS12, tls.VersionTLS13, nil // speaks the policy, and less
+		c.VerifyConnection = func(cs tls.ConnectionState) error {
+			select {
+			case seen <- cs:
+			default:
+			}
+			return nil
+		}
+	})
+	c, err := DialGRPC(addr, WithTLS(lax), WithRequestKey(key), WithServerSPIFFEID(serverID))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = strict.Close() }()
-	short, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	_, err = strict.Encrypt(short, "credentials", []byte("x"))
-	cancel()
-	if err == nil || fake.PublicKeyCalls() != 0 {
-		t.Fatalf("a TLS 1.3 client and a TLS 1.2 server: %v, %d requests reached the server", err, fake.PublicKeyCalls())
-	}
-	lax, err := DialGRPC(addr, WithTLS(cipherontest.ClientTLS(t, ca, "spiffe://prod.example.org/app", ca.Pool)), // MinVersion: TLS 1.2
-		WithRequestKey(key), WithServerSPIFFEID(serverID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = lax.Close() }()
+	defer func() { _ = c.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if _, err := lax.Encrypt(ctx, "credentials", []byte("x")); err != nil {
-		t.Fatalf("a client that asked for TLS 1.2, and a TLS 1.2 server: %v", err)
+	if _, err := c.Encrypt(ctx, "credentials", []byte("x")); err != nil {
+		t.Fatalf("a server that speaks the policy: %v", err)
+	}
+	cs := <-seen
+	if cs.Version != tls.VersionTLS13 || cs.CurveID != tls.X25519MLKEM768 {
+		t.Fatalf("negotiated %s with %v; want TLS 1.3 with X25519MLKEM768", tls.VersionName(cs.Version), cs.CurveID)
 	}
 }
 

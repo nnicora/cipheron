@@ -7,6 +7,7 @@ import java.security.KeyFactory;
 import java.security.PrivateKey;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.security.interfaces.RSAKey;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -77,17 +78,33 @@ final class Pem {
         return b.get(0);
     }
 
-    /** A PKCS #8 private key (one PRIVATE KEY block) of any algorithm the JDK reads: EC, RSA, Ed25519. */
+    /**
+     * The smallest RSA modulus a client key may have: 2048 bits, 112 bits of security strength (NIST SP 800-131A
+     * disallows less) — Crypton's {@code strength.MinRSAModulusBits}, which every RSA floor follows.
+     */
+    static final int MIN_RSA_MODULUS_BITS = 2048;
+
+    /**
+     * A PKCS #8 private key (one PRIVATE KEY block) of any algorithm the JDK reads: EC, RSA, Ed25519. An RSA key below
+     * {@link #MIN_RSA_MODULUS_BITS} is refused by name.
+     */
     static PrivateKey privateKey(byte[] pem) throws GeneralSecurityException {
         byte[] der = one(pem, "PRIVATE KEY");
         PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(der);
         GeneralSecurityException last = null;
         for (String alg : new String[] {"EC", "RSA", "Ed25519"}) {
+            PrivateKey k;
             try {
-                return KeyFactory.getInstance(alg).generatePrivate(spec);
+                k = KeyFactory.getInstance(alg).generatePrivate(spec);
             } catch (GeneralSecurityException e) {
                 last = e;
+                continue;
             }
+            if (k instanceof RSAKey rsa && rsa.getModulus().bitLength() < MIN_RSA_MODULUS_BITS) {
+                throw new GeneralSecurityException("PEM: " + RsaFloor.TOO_SMALL + ": this key has "
+                        + rsa.getModulus().bitLength() + " bits, the minimum is " + MIN_RSA_MODULUS_BITS);
+            }
+            return k;
         }
         throw new GeneralSecurityException("PEM: not a PKCS #8 private key", last);
     }

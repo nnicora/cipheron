@@ -77,17 +77,24 @@ func (t *shim) die(msg string) {
 
 // ready is the line the fake writes once it serves: where, and what to pin.
 type ready struct {
-	Socket     string                  `json:"socket"`
-	HTTPSocket string                  `json:"httpSocket"`
-	TLS        string                  `json:"tls"`
-	HTTPTLS    string                  `json:"httpTls"`
-	CAFile     string                  `json:"caFile"`
-	ClientCert string                  `json:"clientCert"`
-	ClientKey  string                  `json:"clientKey"`
-	RequestKey string                  `json:"requestKey"`
-	ServerID   string                  `json:"serverId"`
-	UID        int                     `json:"uid"`
-	Profiles   map[string]profileReady `json:"profiles"`
+	Socket     string `json:"socket"`
+	HTTPSocket string `json:"httpSocket"`
+	TLS        string `json:"tls"`
+	HTTPTLS    string `json:"httpTls"`
+	// The listeners below the TLS policy (gRPC and the JSON API): TLS 1.3 with X25519 alone, TLS 1.2 alone.
+	TLSClassical  string                  `json:"tlsClassical"`
+	HTTPClassical string                  `json:"httpTlsClassical"`
+	TLS12         string                  `json:"tls12"`
+	HTTPTLS12     string                  `json:"httpTls12"`
+	CAFile        string                  `json:"caFile"`
+	ClientCert    string                  `json:"clientCert"`
+	ClientKey     string                  `json:"clientKey"`
+	RequestKey    string                  `json:"requestKey"`
+	ServerID      string                  `json:"serverId"`
+	UID           int                     `json:"uid"`
+	Profiles      map[string]profileReady `json:"profiles"`
+	// The RSA chains of the RSA floor tests (rsapki.go), with -rsa only.
+	RSA map[string]rsaReady `json:"rsa,omitempty"`
 }
 
 type profileReady struct {
@@ -100,12 +107,14 @@ type profileReady struct {
 //	harness fake -profiles ledger,people:derived,docs:wrapped
 //
 // on a gRPC unix socket, an HTTP unix socket, gRPC over mutual TLS and the JSON API over mutual TLS (both on
-// 127.0.0.1), writes one JSON line (ready) on standard output, then reads control commands on standard input, one
+// 127.0.0.1, under cipheron's TLS policy: TLS 1.3 with X25519MLKEM768), both again below that policy (TLS 1.3 with
+// X25519 alone, TLS 1.2 alone), writes one JSON line (ready) on standard output, then reads control commands on standard input, one
 // JSON object per line, and answers each with one line ({"ok":...} or {"error":"..."}). It exits when its standard
-// input closes.
+// input closes. With -rsa it also serves the RSA chains of the RSA floor tests (rsapki.go).
 func runFake(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("fake", flag.ContinueOnError)
 	profiles := fs.String("profiles", "ledger", "profiles to serve: name[:shared|wrapped|derived], comma-separated")
+	withRSA := fs.Bool("rsa", false, "also serve the RSA chains of the RSA floor tests (rsapki.go)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -134,33 +143,68 @@ func runFake(ctx context.Context, args []string) error {
 	_, requestKeyFile := cipherontest.RequestKey(tb, dir, "request.key")
 	// While refuse is set, both TLS listeners refuse every client certificate in the handshake, as cipheron refuses
 	// an identity no profile lists: crypto/tls answers the failed VerifyConnection with a bad_certificate alert,
-	// which TLS 1.3 sends after the server's Finished (refuseCertificates).
+	// which TLS 1.3 sends after the server's Finished (refuseCertificates). Every listener records the last
+	// handshake it saw: what the client offered and what was negotiated (lastHandshake).
 	var refuse atomic.Bool
+	seen := &handshakes{}
 	verify := func(c *tls.Config) {
-		c.VerifyConnection = func(tls.ConnectionState) error {
+		c.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			seen.hello(hello)
+			return nil, nil //nolint:nilnil // crypto/tls: the listener's own configuration
+		}
+		c.VerifyConnection = func(cs tls.ConnectionState) error {
+			seen.done(cs)
 			if refuse.Load() {
 				return errNotListed
 			}
 			return nil
 		}
 	}
+	// The listeners below cipheron's TLS policy, which the client must refuse by name: TLS 1.3 with the classical
+	// X25519 alone, and TLS 1.2 alone.
+	classical := func(c *tls.Config) {
+		verify(c)
+		c.CurvePreferences = []tls.CurveID{tls.X25519}
+	}
+	tls12 := func(c *tls.Config) {
+		verify(c)
+		c.MinVersion, c.MaxVersion = tls.VersionTLS12, tls.VersionTLS12
+		c.CurvePreferences = nil
+	}
 	leaf := ca.Server(tb, serverID)
 	httpTLS, err := serveHTTPTLS(tb, fake, leaf, ca, verify)
 	if err != nil {
 		return err
 	}
+	httpClassical, err := serveHTTPTLS(tb, fake, leaf, ca, classical)
+	if err != nil {
+		return err
+	}
+	httpTLS12, err := serveHTTPTLS(tb, fake, leaf, ca, tls12)
+	if err != nil {
+		return err
+	}
 	r := ready{
-		Socket:     fake.ServeSocket(tb),
-		HTTPSocket: fake.ServeHTTPSocket(tb),
-		TLS:        fake.ServeTLSConfig(tb, leaf, ca, verify),
-		HTTPTLS:    httpTLS,
-		CAFile:     cipherontest.Write(tb, dir, "ca.pem", ca.PEM, 0o644),
-		ClientCert: cipherontest.Write(tb, dir, "client.pem", client.ChainPEM, 0o644),
-		ClientKey:  cipherontest.Write(tb, dir, "client.key", client.KeyPEM, 0o600),
-		RequestKey: requestKeyFile,
-		ServerID:   serverID,
-		UID:        os.Getuid(),
-		Profiles:   map[string]profileReady{},
+		Socket:        fake.ServeSocket(tb),
+		HTTPSocket:    fake.ServeHTTPSocket(tb),
+		TLS:           fake.ServeTLSConfig(tb, leaf, ca, verify),
+		HTTPTLS:       httpTLS,
+		TLSClassical:  fake.ServeTLSConfig(tb, leaf, ca, classical),
+		HTTPClassical: httpClassical,
+		TLS12:         fake.ServeTLSConfig(tb, leaf, ca, tls12),
+		HTTPTLS12:     httpTLS12,
+		CAFile:        cipherontest.Write(tb, dir, "ca.pem", ca.PEM, 0o644),
+		ClientCert:    cipherontest.Write(tb, dir, "client.pem", client.ChainPEM, 0o644),
+		ClientKey:     cipherontest.Write(tb, dir, "client.key", client.KeyPEM, 0o600),
+		RequestKey:    requestKeyFile,
+		ServerID:      serverID,
+		UID:           os.Getuid(),
+		Profiles:      map[string]profileReady{},
+	}
+	if *withRSA {
+		if r.RSA, err = serveRSAChains(tb, fake, ca, dir, verify); err != nil {
+			return err
+		}
 	}
 	for _, n := range names {
 		r.Profiles[n] = profileReady{Fingerprint: fake.Fingerprint(n), ContextDigest: fake.ContextDigest(n)}
@@ -169,14 +213,54 @@ func runFake(ctx context.Context, args []string) error {
 	if err := out.Encode(r); err != nil {
 		return err
 	}
-	return control(ctx, &harness{fake: fake, refuse: &refuse}, out, os.Stdin)
+	return control(ctx, &harness{fake: fake, refuse: &refuse, seen: seen}, out, os.Stdin)
 }
 
 var errNotListed = errors.New("no profile lists the identity")
 
-// serveHTTPTLS serves the fake's JSON API over mutual TLS 1.3 on 127.0.0.1, as cipheron's network listener serves
-// it to a client that offers ALPN http/1.1: the server presents leaf and requires a client certificate issued by
-// clientCA. It returns the address.
+// handshakes is the last TLS handshake any listener saw: what the client offered in its ClientHello and, once the
+// handshake got as far as the server's verification of the client, the version and key exchange it negotiated.
+type handshakes struct {
+	mu   sync.Mutex
+	last handshake
+}
+
+type handshake struct {
+	OfferedVersions []string `json:"offeredVersions"`
+	OfferedGroups   []string `json:"offeredGroups"`
+	Version         string   `json:"version"`
+	Group           string   `json:"group"`
+}
+
+func (h *handshakes) hello(hello *tls.ClientHelloInfo) {
+	var hs handshake
+	for _, v := range hello.SupportedVersions {
+		hs.OfferedVersions = append(hs.OfferedVersions, tls.VersionName(v))
+	}
+	for _, g := range hello.SupportedCurves {
+		hs.OfferedGroups = append(hs.OfferedGroups, g.String())
+	}
+	h.mu.Lock()
+	h.last = hs
+	h.mu.Unlock()
+}
+
+func (h *handshakes) done(cs tls.ConnectionState) {
+	h.mu.Lock()
+	h.last.Version, h.last.Group = tls.VersionName(cs.Version), cs.CurveID.String()
+	h.mu.Unlock()
+}
+
+func (h *handshakes) get() handshake {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.last
+}
+
+// serveHTTPTLS serves the fake's JSON API over mutual TLS on 127.0.0.1, as cipheron's network listener serves it to
+// a client that offers ALPN http/1.1 — TLS 1.3 only, with the post-quantum hybrid X25519MLKEM768 required, unless
+// configure says otherwise: the server presents leaf and requires a client certificate issued by clientCA. It
+// returns the address.
 func serveHTTPTLS(tb *shim, fake *cipherontest.Server, leaf *cipherontest.Leaf, clientCA *cipherontest.CA,
 	configure func(*tls.Config),
 ) (string, error) {
@@ -188,8 +272,11 @@ func serveHTTPTLS(tb *shim, fake *cipherontest.Server, leaf *cipherontest.Leaf, 
 		Certificates: []tls.Certificate{pair},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		ClientCAs:    clientCA.Pool,
-		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{"http/1.1"},
+		// cipheron's listener: TLS 1.3 only, with the post-quantum hybrid X25519MLKEM768 required.
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+		NextProtos:       []string{"http/1.1"},
 	}
 	configure(cfg)
 	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
@@ -202,10 +289,12 @@ func serveHTTPTLS(tb *shim, fake *cipherontest.Server, leaf *cipherontest.Leaf, 
 	return l.Addr().String(), nil
 }
 
-// harness is what the control commands act on: the fake, and the TLS listeners' refusal switch.
+// harness is what the control commands act on: the fake, the TLS listeners' refusal switch, and the last handshake
+// they saw.
 type harness struct {
 	fake   *cipherontest.Server
 	refuse *atomic.Bool
+	seen   *handshakes
 }
 
 func parseProfiles(s string) (names, kinds []string, err error) {
@@ -293,6 +382,8 @@ func (h *harness) apply(c command) (any, error) {
 	switch c.Op {
 	case "refuseCertificates":
 		h.refuse.Store(c.N != 0)
+	case "lastHandshake":
+		return h.seen.get(), nil
 	case "setMode":
 		m, ok := modes[c.Mode]
 		if !ok {

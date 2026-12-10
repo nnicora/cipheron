@@ -3,26 +3,17 @@ package io.github.nnicora.cipheron.internal.client;
 import io.grpc.Context;
 
 import java.nio.ByteBuffer;
-import java.security.KeyManagementException;
-import java.security.SecureRandom;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.BiFunction;
 
-import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLContextSpi;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLEngineResult;
 import javax.net.ssl.SSLException;
-import javax.net.ssl.SSLParameters;
-import javax.net.ssl.SSLServerSocketFactory;
-import javax.net.ssl.SSLSession;
-import javax.net.ssl.SSLSessionContext;
-import javax.net.ssl.SSLSocketFactory;
-import javax.net.ssl.TrustManager;
+
+import org.bouncycastle.tls.AlertDescription;
+import org.bouncycastle.tls.TlsFatalAlertReceived;
 
 /**
  * cipheron refusing this client's CERTIFICATE in the TLS handshake ({@code internal/client/refusal.go}): an identity no
@@ -62,7 +53,9 @@ final class CertificateRefusals {
 
     /**
      * How the JDK words an alert it received ({@code sun.security.ssl.Alert}): "(bad_certificate) Received fatal
-     * alert: bad_certificate" in JDK 21. The JDK exposes no alert code, so the name is read after this.
+     * alert: bad_certificate" in JDK 21. The JDK exposes no alert code, so the name is read after this. Bouncy
+     * Castle's engine, which the network path runs on ({@link TlsPolicy}), carries the alert it received as a
+     * {@link TlsFatalAlertReceived} among the exception's causes, which is read first.
      */
     private static final String RECEIVED = "Received fatal alert: ";
 
@@ -83,8 +76,17 @@ final class CertificateRefusals {
         }
     }
 
-    /** The name of the alert {@code x} says was received, or "". */
+    /**
+     * The name of the alert {@code x} says was received from the peer, or "". An alert this side raised itself
+     * (Bouncy Castle's {@code TlsFatalAlert}) is none.
+     */
     static String alertOf(SSLException x) {
+        Throwable t = x;
+        for (int depth = 0; t != null && depth < 32; depth++, t = t.getCause()) {
+            if (t instanceof TlsFatalAlertReceived r) {
+                return AlertDescription.getName(r.getAlertDescription());
+            }
+        }
         String m = x.getMessage();
         int i = m == null ? -1 : m.lastIndexOf(RECEIVED);
         return i < 0 ? "" : m.substring(i + RECEIVED.length()).strip();
@@ -144,7 +146,7 @@ final class CertificateRefusals {
      * tell {@code sink} of it, and of every handshake that completed ({@code sink} null: tell nobody).
      */
     static SSLContext watching(SSLContext real, CertificateRefusals sink) {
-        return new Watched(new Spi(real, sink), real);
+        return Engines.wrapping(real, e -> watch(e, sink));
     }
 
     /** {@code e}, watched as {@link #watching}'s engines are. */
@@ -152,78 +154,14 @@ final class CertificateRefusals {
         return new Engine(e, sink);
     }
 
-    private static final class Watched extends SSLContext {
-        Watched(SSLContextSpi spi, SSLContext real) {
-            super(spi, real.getProvider(), real.getProtocol());
-        }
-    }
-
-    private static final class Spi extends SSLContextSpi {
-        private final SSLContext real;
-        private final CertificateRefusals sink;
-
-        Spi(SSLContext real, CertificateRefusals sink) {
-            this.real = real;
-            this.sink = sink;
-        }
-
-        @Override
-        protected void engineInit(KeyManager[] km, TrustManager[] tm, SecureRandom random)
-                throws KeyManagementException {
-            real.init(km, tm, random);
-        }
-
-        @Override
-        protected SSLSocketFactory engineGetSocketFactory() {
-            throw new UnsupportedOperationException("cipheron: TLS runs on engines only");
-        }
-
-        @Override
-        protected SSLServerSocketFactory engineGetServerSocketFactory() {
-            throw new UnsupportedOperationException("cipheron: a client serves no TLS");
-        }
-
-        @Override
-        protected SSLEngine engineCreateSSLEngine() {
-            return watch(real.createSSLEngine(), sink);
-        }
-
-        @Override
-        protected SSLEngine engineCreateSSLEngine(String host, int port) {
-            return watch(real.createSSLEngine(host, port), sink);
-        }
-
-        @Override
-        protected SSLSessionContext engineGetServerSessionContext() {
-            return real.getServerSessionContext();
-        }
-
-        @Override
-        protected SSLSessionContext engineGetClientSessionContext() {
-            return real.getClientSessionContext();
-        }
-
-        @Override
-        protected SSLParameters engineGetDefaultSSLParameters() {
-            return real.getDefaultSSLParameters();
-        }
-
-        @Override
-        protected SSLParameters engineGetSupportedSSLParameters() {
-            return real.getSupportedSSLParameters();
-        }
-    }
-
-    /** The JDK's engine, watched: whether its handshake completed on TLS 1.3, and what alert ended it. */
-    private static final class Engine extends SSLEngine {
-        private final SSLEngine e;
+    /** An engine, watched: whether its handshake completed on TLS 1.3, and what alert ended it. */
+    private static final class Engine extends Engines.Forwarding {
         private final CertificateRefusals sink;
         private volatile boolean authenticated;
         private boolean reported;
 
         Engine(SSLEngine e, CertificateRefusals sink) {
-            super(e.getPeerHost(), e.getPeerPort());
-            this.e = e;
+            super(e);
             this.sink = sink;
         }
 
@@ -266,151 +204,6 @@ final class CertificateRefusals {
                 }
             }
             return r;
-        }
-
-        @Override
-        public Runnable getDelegatedTask() {
-            return e.getDelegatedTask();
-        }
-
-        @Override
-        public void closeInbound() throws SSLException {
-            e.closeInbound();
-        }
-
-        @Override
-        public boolean isInboundDone() {
-            return e.isInboundDone();
-        }
-
-        @Override
-        public void closeOutbound() {
-            e.closeOutbound();
-        }
-
-        @Override
-        public boolean isOutboundDone() {
-            return e.isOutboundDone();
-        }
-
-        @Override
-        public String[] getSupportedCipherSuites() {
-            return e.getSupportedCipherSuites();
-        }
-
-        @Override
-        public String[] getEnabledCipherSuites() {
-            return e.getEnabledCipherSuites();
-        }
-
-        @Override
-        public void setEnabledCipherSuites(String[] suites) {
-            e.setEnabledCipherSuites(suites);
-        }
-
-        @Override
-        public String[] getSupportedProtocols() {
-            return e.getSupportedProtocols();
-        }
-
-        @Override
-        public String[] getEnabledProtocols() {
-            return e.getEnabledProtocols();
-        }
-
-        @Override
-        public void setEnabledProtocols(String[] protocols) {
-            e.setEnabledProtocols(protocols);
-        }
-
-        @Override
-        public SSLSession getSession() {
-            return e.getSession();
-        }
-
-        @Override
-        public SSLSession getHandshakeSession() {
-            return e.getHandshakeSession();
-        }
-
-        @Override
-        public void beginHandshake() throws SSLException {
-            e.beginHandshake();
-        }
-
-        @Override
-        public SSLEngineResult.HandshakeStatus getHandshakeStatus() {
-            return e.getHandshakeStatus();
-        }
-
-        @Override
-        public void setUseClientMode(boolean mode) {
-            e.setUseClientMode(mode);
-        }
-
-        @Override
-        public boolean getUseClientMode() {
-            return e.getUseClientMode();
-        }
-
-        @Override
-        public void setNeedClientAuth(boolean need) {
-            e.setNeedClientAuth(need);
-        }
-
-        @Override
-        public boolean getNeedClientAuth() {
-            return e.getNeedClientAuth();
-        }
-
-        @Override
-        public void setWantClientAuth(boolean want) {
-            e.setWantClientAuth(want);
-        }
-
-        @Override
-        public boolean getWantClientAuth() {
-            return e.getWantClientAuth();
-        }
-
-        @Override
-        public void setEnableSessionCreation(boolean flag) {
-            e.setEnableSessionCreation(flag);
-        }
-
-        @Override
-        public boolean getEnableSessionCreation() {
-            return e.getEnableSessionCreation();
-        }
-
-        @Override
-        public SSLParameters getSSLParameters() {
-            return e.getSSLParameters();
-        }
-
-        @Override
-        public void setSSLParameters(SSLParameters params) {
-            e.setSSLParameters(params);
-        }
-
-        @Override
-        public String getApplicationProtocol() {
-            return e.getApplicationProtocol();
-        }
-
-        @Override
-        public String getHandshakeApplicationProtocol() {
-            return e.getHandshakeApplicationProtocol();
-        }
-
-        @Override
-        public void setHandshakeApplicationProtocolSelector(BiFunction<SSLEngine, List<String>, String> selector) {
-            e.setHandshakeApplicationProtocolSelector(selector);
-        }
-
-        @Override
-        public BiFunction<SSLEngine, List<String>, String> getHandshakeApplicationProtocolSelector() {
-            return e.getHandshakeApplicationProtocolSelector();
         }
     }
 }

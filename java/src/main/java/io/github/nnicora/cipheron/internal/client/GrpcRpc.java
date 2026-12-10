@@ -43,16 +43,16 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.TimeUnit;
 
-import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManager;
 
 /**
  * One gRPC connection (a channel) to cipheron, over the unix socket (NIO on the JDK socket, with the server's uid checked
- * on the connection itself) or mutual TLS. Every request declares its size ({@code cipheron-request-bytes}) and carries
- * its request id ({@code x-request-id}); nothing is compressed; calls wait for a connection until their deadline,
- * unless the last attempt was an identity refusal ({@code internal/client/dial.go}); cipheron refusing this client's
- * certificate ends the calls on the connection at once ({@link CertificateRefusals}).
+ * on the connection itself) or mutual TLS (TLS 1.3 with X25519MLKEM768 only, {@link TlsPolicy}; a call waiting for a
+ * connection the policy refused names the last refusal when it ends). Every request declares its size
+ * ({@code cipheron-request-bytes}) and carries its request id ({@code x-request-id}); nothing is compressed; calls
+ * wait for a connection until their deadline, unless the last attempt was an identity refusal
+ * ({@code internal/client/dial.go}); cipheron refusing this client's certificate ends the calls on the connection at
+ * once ({@link CertificateRefusals}).
  */
 final class GrpcRpc implements Rpc {
     static final Metadata.Key<String> REQUEST_BYTES =
@@ -70,14 +70,16 @@ final class GrpcRpc implements Rpc {
     private final EventLoopGroup group;
     private final IdentityState id;
     private final CertificateRefusals refusals;
+    private final TlsPolicy policy;
     private final int maxMessage;
 
     private GrpcRpc(ManagedChannel channel, EventLoopGroup group, IdentityState id, CertificateRefusals refusals,
-            int maxMessage) {
+            TlsPolicy policy, int maxMessage) {
         this.channel = channel;
         this.group = group;
         this.id = id;
         this.refusals = refusals;
+        this.policy = policy;
         this.maxMessage = maxMessage;
     }
 
@@ -103,34 +105,35 @@ final class GrpcRpc implements Rpc {
             }
             return ch;
         });
-        return new GrpcRpc(b.build(), group, id, null, maxMessage);
+        return new GrpcRpc(b.build(), group, id, null, null, maxMessage);
     }
 
     /** A connection over mutual TLS to {@code authority}. */
     static GrpcRpc network(String authority, Tls.FileKeyManager keys, Tls.ServerTrust trust, IdentityState id,
             int maxMessage) {
         CertificateRefusals refusals = new CertificateRefusals();
-        SSLContext jdk;
+        TlsPolicy policy = new TlsPolicy();
+        SSLContext tls;
         try {
-            jdk = SSLContext.getInstance("TLSv1.3");
-            jdk.init(new KeyManager[] {keys}, new TrustManager[] {trust}, null);
+            tls = policy.context(keys, trust);
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("cipheron: TLS: " + e.getMessage(), e);
         }
-        // TLS 1.3 only, ALPN h2, HTTP/2's cipher suites: what GrpcSslContexts configures for the JDK provider, on an
-        // SSLContext whose engines watch for cipheron's refusal of this client's certificate.
-        SslContext ssl = new JdkSslContext(CertificateRefusals.watching(jdk, refusals), true, Http2SecurityUtil.CIPHERS,
+        // TLS 1.3 with X25519MLKEM768 only (TlsPolicy), ALPN h2, HTTP/2's cipher suites: what GrpcSslContexts
+        // configures for a JDK-API provider, on an SSLContext whose engines watch for cipheron's refusal of this
+        // client's certificate.
+        SslContext ssl = new JdkSslContext(CertificateRefusals.watching(tls, refusals), true, Http2SecurityUtil.CIPHERS,
                 SupportedCipherSuiteFilter.INSTANCE,
                 new ApplicationProtocolConfig(ApplicationProtocolConfig.Protocol.ALPN,
                         ApplicationProtocolConfig.SelectorFailureBehavior.NO_ADVERTISE,
                         ApplicationProtocolConfig.SelectedListenerFailureBehavior.ACCEPT,
                         ApplicationProtocolNames.HTTP_2),
-                ClientAuth.NONE, new String[] {"TLSv1.3"}, false);
+                ClientAuth.NONE, new String[] {TlsPolicy.PROTOCOL}, false);
         ManagedChannel ch = NettyChannelBuilder.forTarget(authority).sslContext(ssl).maxInboundMessageSize(maxMessage)
                 .flowControlWindow(STREAM_WINDOW).keepAliveTime(KEEPALIVE_TIME.toSeconds(), TimeUnit.SECONDS)
                 .keepAliveTimeout(KEEPALIVE_TIMEOUT.toSeconds(), TimeUnit.SECONDS).keepAliveWithoutCalls(false)
                 .intercept(new Declare()).build();
-        return new GrpcRpc(ch, null, id, refusals, maxMessage);
+        return new GrpcRpc(ch, null, id, refusals, policy, maxMessage);
     }
 
     @Override
@@ -162,6 +165,14 @@ final class GrpcRpc implements Rpc {
             CertificateRefusals.Refusal refused = CertificateRefusals.find(cause != null ? cause : e);
             if (refused != null) {
                 throw certificateRefused(refused, requestId);
+            }
+            TlsPolicy.Refusal tls = policy == null ? null : policy.last();
+            Status.Code code = e.getStatus().getCode();
+            if (tls != null && (code == Status.Code.DEADLINE_EXCEEDED || code == Status.Code.UNAVAILABLE)) {
+                // The call waited for a connection the TLS policy refused: its end names the last refusal.
+                String msg = e.getStatus().getDescription() == null ? code.name() : e.getStatus().getDescription();
+                throw new RpcFailure(code.value(), msg + "; the last connection attempt: " + tls.getMessage(), null,
+                        null, null, false, false, requestId, tls);
             }
             throw failure(e, requestId);
         } catch (Exception e) {

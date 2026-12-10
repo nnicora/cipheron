@@ -213,8 +213,9 @@ var (
 	// network it is also cipheron refusing this client's certificate in the TLS handshake — an identity no profile
 	// lists or outside its trust bundle's scope, a chain no trust bundle verifies — told by a TLS alert the server
 	// this client verified sent (TLS 1.3); cipheron's log has the reason. That fails the call at once, not at
-	// its deadline, and does not stick: the next call tries a new connection. (A TLS 1.2 server's alert is not
-	// authenticated, so over TLS 1.2 the call waits for a connection as for a server not up yet.) That case is
+	// its deadline, and does not stick: the next call tries a new connection. (An alert during the handshake is not
+	// authenticated, so the call waits for a connection as for a server not up yet. The client speaks TLS 1.3
+	// with X25519MLKEM768 only, so a TLS 1.2 server is never reached.) That case is
 	// ErrCertificateRefused too.
 	ErrPermissionDenied = errors.New("cipheron: permission denied")
 	// ErrCertificateRefused: cipheron refused this client's CERTIFICATE in the TLS handshake — not a call: no
@@ -605,7 +606,7 @@ const (
 // handshake so a rotated certificate is picked up without a restart; caFile is the CA bundle the server's
 // certificate must verify against, read once. Each file must be owned by root or this process's user and
 // writable by no one else, the key readable by no one else (0400, 0440, 0600, 0640), all paths absolute, in a
-// directory chain as WithRequestKeyFile's. The connection is TLS 1.3 at least.
+// directory chain as WithRequestKeyFile's. The connection is TLS 1.3 with X25519MLKEM768, as every one.
 func WithTLSFiles(certFile, keyFile, caFile string) Option {
 	return opt(client.WithTLSFiles(certFile, keyFile, caFile))
 }
@@ -614,10 +615,9 @@ func WithTLSFiles(certFile, keyFile, caFile string) Option {
 // such as go-spiffe's Workload API configurations. It must present a client certificate (a non-empty chain
 // with its private key, or GetClientCertificate) and verify the server with its own roots (RootCAs) or its own
 // verification (VerifyConnection, VerifyPeerCertificate): a configuration that would fall back on the system's
-// roots is refused. It is cloned. A configuration that sets no MinVersion gets TLS 1.3; one that sets
-// tls.VersionTLS12 keeps it (for a cipheron whose network.tls.minVersion is "1.2"), and gives up, on a TLS 1.2
-// connection, the immediate ErrPermissionDenied when cipheron refuses this client's certificate: a TLS 1.2 alert is
-// not authenticated, so the call waits until its context ends instead.
+// roots is refused. It is cloned. Its TLS versions and key exchanges are not kept: every connection is TLS 1.3
+// only with the post-quantum hybrid X25519MLKEM768, as cipheron's listener requires, and a server that offers less
+// is refused in the handshake.
 func WithTLSConfig(cfg *tls.Config) Option { return opt(client.WithTLS(cfg)) }
 
 // WithServerSPIFFEID makes the Client accept, on the network, only a server whose certificate verifies against

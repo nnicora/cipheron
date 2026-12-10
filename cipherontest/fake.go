@@ -1972,7 +1972,8 @@ func (s *Server) ServeTLS(tb testing.TB, leaf *Leaf, clientCA *CA) string {
 }
 
 // ServeTLSConfig is ServeTLS with its TLS configuration passed to configure (nil: none) before it is used: a
-// test sets a VerifyConnection that refuses clients, or the versions.
+// test sets a VerifyConnection that refuses clients, or the versions and groups (the default is cipheron's: TLS 1.3
+// only, X25519MLKEM768 required).
 func (s *Server) ServeTLSConfig(tb testing.TB, leaf *Leaf, clientCA *CA, configure func(*tls.Config)) string {
 	tb.Helper()
 	pair, err := tls.X509KeyPair(leaf.ChainPEM, leaf.KeyPEM)
@@ -1983,7 +1984,10 @@ func (s *Server) ServeTLSConfig(tb testing.TB, leaf *Leaf, clientCA *CA, configu
 		Certificates: []tls.Certificate{pair},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		ClientCAs:    clientCA.Pool,
-		MinVersion:   tls.VersionTLS12,
+		// cipheron's listener: TLS 1.3 only, with the post-quantum hybrid X25519MLKEM768 required.
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
 	}
 	if configure != nil {
 		configure(cfg)
@@ -2007,7 +2011,7 @@ func ClientTLS(tb testing.TB, ca *CA, id string, roots *x509.CertPool) *tls.Conf
 	if err != nil {
 		tb.Fatal(err)
 	}
-	return &tls.Config{Certificates: []tls.Certificate{pair}, RootCAs: roots, MinVersion: tls.VersionTLS12}
+	return &tls.Config{Certificates: []tls.Certificate{pair}, RootCAs: roots, MinVersion: tls.VersionTLS13}
 }
 
 // RequestKey is a new request key pair, and the private key written as `cipheron keygen caller` writes it, to

@@ -141,13 +141,13 @@ func TestCertificateRefusalFailsFastAndDoesNotStick(t *testing.T) {
 
 // TestUnauthenticatedRefusalsStayTransient: a refusal alert the client cannot attribute to the server it
 // verified does not fail a call fast — the call waits for a connection until its context ends, as for any
-// transient failure: a TLS 1.2 server's alert (plaintext, before either Finished), and an alert written in
+// transient failure: a TLS 1.2 server (refused by the client's TLS policy in the handshake), and an alert written in
 // plaintext into the TCP stream in place of the server's answer (what an on-path attacker could inject). Over
 // HTTP, which does not wait, it is UNAVAILABLE, not PERMISSION_DENIED.
 func TestUnauthenticatedRefusalsStayTransient(t *testing.T) {
 	var refuse atomic.Bool
 	refuse.Store(true)
-	tls12, tc, _ := refusingServer(t, &refuse, func(c *tls.Config) { c.MaxVersion = tls.VersionTLS12 })
+	tls12, tc, _ := refusingServer(t, &refuse, func(c *tls.Config) { c.MinVersion, c.MaxVersion = tls.VersionTLS12, tls.VersionTLS12 })
 	injected := injectAlert(t)
 	for name, addr := range map[string]string{"a TLS 1.2 server": tls12, "an injected plaintext alert": injected} {
 		g, err := DialGRPC(addr, WithTLS(tc), WithRequestKey(requestKey(t)), WithServerSPIFFEID(refusalServerID))

@@ -37,10 +37,10 @@ const (
 //
 // The server is verified by hostname (the address's host) unless WithServerSPIFFEID asks for its SPIFFE ID.
 //
-// The configuration requires TLS 1.3 (MinVersion): cipheron's listener serves it — and requires it unless its
-// network.tls.minVersion says "1.2" — and only under TLS 1.3 is cipheron's refusal of this client's certificate an
-// authenticated alert, which fails a call at once (refusal.go). A caller that must reach a cipheron limited to TLS
-// 1.2 lowers MinVersion on the configuration returned and passes it to WithTLS.
+// The configuration requires TLS 1.3 (MinVersion): cipheron's listener requires it, with the post-quantum hybrid
+// X25519MLKEM768, and only under TLS 1.3 is cipheron's refusal of this client's certificate an authenticated alert,
+// which fails a call at once (refusal.go). A client holds every connection to that policy whatever the
+// configuration says (WithTLS).
 func TLSFromFiles(certFile, keyFile, caFile string) (*tls.Config, error) {
 	caPEM, err := secpath.ReadFile(caFile, "cipheron CA file", secpath.Public, maxPEMFileBytes)
 	if err != nil {
@@ -52,6 +52,11 @@ func TLSFromFiles(certFile, keyFile, caFile string) (*tls.Config, error) {
 	}
 	pool := x509.NewCertPool()
 	for _, ca := range cas {
+		// The RSA floor (rsafloor.go): every chain through an RSA CA below 2048 bits would be refused at the
+		// handshake, so the bundle is refused here, by name.
+		if err := checkCertificateKey("the CA", ca); err != nil {
+			return nil, fmt.Errorf("cipheron CA file %s: %w", caFile, err)
+		}
 		pool.AddCert(ca)
 	}
 	kp := &keyPairFiles{certFile: certFile, keyFile: keyFile, now: time.Now}
@@ -106,6 +111,11 @@ func (k *keyPairFiles) load() (*tls.Certificate, error) {
 	}
 	if pair.Leaf == nil {
 		return nil, errors.New("cipheron client certificate: the leaf did not parse")
+	}
+	// The RSA floor (rsafloor.go): a renewal to an RSA certificate below 2048 bits is refused like a pair that
+	// does not load — the last good one is presented until it expires (get).
+	if err := checkOwnCertificate(&pair); err != nil {
+		return nil, fmt.Errorf("cipheron client certificate %s: %w", k.certFile, err)
 	}
 	return &pair, nil
 }

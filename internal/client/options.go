@@ -150,18 +150,18 @@ func WithAnyServer() Option {
 // configuration is cloned; later changes to cfg do not reach the client. Required (or WithTLSFiles) with a
 // network address, refused with a socket.
 //
-// TLS VERSION. A configuration that sets no MinVersion gets TLS 1.3 (cipheron's listener serves it, and requires it
-// unless its network.tls.minVersion says "1.2"). A MinVersion the caller wrote is kept — write tls.VersionTLS12 only
-// for a cipheron configured for it — and costs the fail-fast below on a connection that negotiates 1.2: cipheron
-// refusing this client's certificate is told by a TLS alert, which only TLS 1.3 authenticates (refusal.go), so over
-// TLS 1.2 a refused client's call waits until its context ends instead of failing at once with PERMISSION_DENIED.
+// TLS VERSION AND KEY EXCHANGE are not the caller's: every connection is TLS 1.3 only, with the post-quantum hybrid
+// X25519MLKEM768 required (tlspolicy.go), as cipheron's listener requires. The configuration's MinVersion,
+// MaxVersion, CurvePreferences and CipherSuites are replaced on the client's clone; a server that speaks only TLS
+// 1.2, or only classical key exchanges, is refused in the handshake.
 // Given twice, the last configuration is used (two configurations are not compared).
 func WithTLS(cfg *tls.Config) Option {
 	return func(o *options) { o.tls = cfg }
 }
 
 // WithTLSFiles is WithTLS with the configuration TLSFromFiles reads from certFile, keyFile and caFile, read
-// when the client is made — after the address was found to be a network one. TLS 1.3 at least. Given again with
+// when the client is made — after the address was found to be a network one. TLS 1.3 with X25519MLKEM768, as
+// every connection (WithTLS). Given again with
 // other files, the client is refused.
 func WithTLSFiles(certFile, keyFile, caFile string) Option {
 	return func(o *options) {
@@ -731,14 +731,19 @@ func readRequestKey(path string) (ed25519.PrivateKey, error) {
 
 // clientTLS is the client's own clone of cfg, refused when it presents no client certificate or would verify
 // the server against the system's roots or not at all, with the SPIFFE ID check installed when serverSPIFFEID
-// is set, and with every verification of the server marked so that its refusal is ErrServerIdentity.
+// is set, with every verification of the server marked so that its refusal is ErrServerIdentity, and held to the
+// TLS policy: TLS 1.3 only with X25519MLKEM768 (tlspolicy.go).
 func clientTLS(cfg *tls.Config, serverSPIFFEID string) (*tls.Config, error) {
-	c := cfg.Clone()
-	if c.MinVersion == 0 {
-		// Unset: TLS 1.3, not crypto/tls's 1.2. cipheron's listener serves 1.3, and only a TLS 1.3 alert is
-		// authenticated (refusal.go). A MinVersion the caller wrote is the caller's (WithTLS).
-		c.MinVersion = tls.VersionTLS13
+	c, err := verifyingClientTLS(cfg, serverSPIFFEID)
+	if err != nil {
+		return nil, err
 	}
+	return requireTLSPolicy(c), nil // whatever versions and groups cfg asked for (tlspolicy.go)
+}
+
+// verifyingClientTLS is clientTLS before the TLS policy: the clone, its checks and its verification of the server.
+func verifyingClientTLS(cfg *tls.Config, serverSPIFFEID string) (*tls.Config, error) {
+	c := cfg.Clone()
 	if err := checkClientCertificate(c); err != nil {
 		return nil, err
 	}
@@ -798,11 +803,16 @@ func clientTLS(cfg *tls.Config, serverSPIFFEID string) (*tls.Config, error) {
 			inter.AddCert(ic)
 		}
 		leaf := cs.PeerCertificates[0]
-		if _, err := leaf.Verify(x509.VerifyOptions{
+		chains, err := leaf.Verify(x509.VerifyOptions{
 			Roots: roots, Intermediates: inter, CurrentTime: now,
 			KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		}); err != nil {
+		})
+		if err != nil {
 			return &identityError{fmt.Errorf("cipheron: the server's certificate: %w", err)}
+		}
+		// The RSA floor over the chains verified here, the root included (rsafloor.go): the TLS stack verified none.
+		if err := checkVerifiedChains(chains); err != nil {
+			return &identityError{err}
 		}
 		got, err := x509svid.IDFromCert(leaf)
 		if err != nil {
@@ -851,8 +861,8 @@ func checkClientCertificate(c *tls.Config) error {
 	return nil
 }
 
-// usableCertificate refuses a client certificate with no chain, no private key, or a leaf that does not
-// parse; it fills Leaf in when it was left empty.
+// usableCertificate refuses a client certificate with no chain, no private key, a leaf that does not parse, or a
+// leaf or chain certificate of RSA below 2048 bits (rsafloor.go); it fills Leaf in when it was left empty.
 func usableCertificate(cert *tls.Certificate) error {
 	if cert == nil || len(cert.Certificate) == 0 || cert.PrivateKey == nil {
 		return errors.New("cipheron: the TLS configuration's client certificate is empty (no certificate chain or " +
@@ -865,5 +875,5 @@ func usableCertificate(cert *tls.Certificate) error {
 		}
 		cert.Leaf = leaf
 	}
-	return nil
+	return checkOwnCertificate(cert)
 }

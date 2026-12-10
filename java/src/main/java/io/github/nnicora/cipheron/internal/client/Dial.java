@@ -21,6 +21,9 @@ import io.github.nnicora.cipheron.internal.wire.Refusals;
 
 import java.nio.file.Files;
 import java.security.GeneralSecurityException;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
+import java.util.List;
 
 /** Builds a client from its plan, and maps what a call failed with to the public exceptions. */
 public final class Dial {
@@ -37,8 +40,15 @@ public final class Dial {
         if (!plan.endpoint().isSocket()) {
             try {
                 keys = new Tls.FileKeyManager(plan.certFile(), plan.keyFile());
-                trust = new Tls.ServerTrust(Pem.certificates(Files.readAllBytes(plan.caFile())),
-                        plan.serverSpiffeId(), id);
+                List<X509Certificate> cas = Pem.certificates(Files.readAllBytes(plan.caFile()));
+                try {
+                    // The RSA floor: every chain through an RSA CA below 2048 bits would be refused at the
+                    // handshake, so the bundle is refused here, by name ({@code tlsfiles.go}).
+                    RsaFloor.checkCas(cas);
+                } catch (CertificateException e) {
+                    throw new GeneralSecurityException("cipheron CA file " + plan.caFile() + ": " + e.getMessage(), e);
+                }
+                trust = new Tls.ServerTrust(cas, plan.serverSpiffeId(), id);
             } catch (GeneralSecurityException | java.io.IOException e) {
                 throw new IllegalArgumentException("cipheron: TLS files: " + e.getMessage(), e);
             }
@@ -64,15 +74,15 @@ public final class Dial {
         return new Core(plan, rpcs, id);
     }
 
-    /**
-     * The public exception a call answers for {@code e}: the client's own decisions as they are; a refusal by its
-     * status code and its reason in cipheron's domain; an end of the call's own deadline as such.
-     */
     /** The public exception of one batch item's refusal (no transport behind it: its code and reason alone). */
     public static CipheronException mapItem(Core core, Core.Call call, RpcFailure f) {
         return map(core, call, f);
     }
 
+    /**
+     * The public exception a call answers for {@code e}: the client's own decisions as they are; a refusal by its
+     * status code and its reason in cipheron's domain; an end of the call's own deadline as such.
+     */
     public static CipheronException map(Core core, Core.Call call, Throwable e) {
         CipheronException out;
         if (e instanceof CipheronException ce) {

@@ -117,7 +117,7 @@ proved cannot be written by the caller, so a request cannot claim to be someone 
 
 | | socket | network |
 | --- | --- | --- |
-| connect to | the unix socket (`socket.path`) | `network.address`, TLS 1.3 (or 1.2 if configured), a client certificate required |
+| connect to | the unix socket (`socket.path`) | `network.address`, TLS 1.3 with the X25519MLKEM768 key exchange only, a client certificate required |
 | gRPC | a connection whose first bytes are the HTTP/2 client preface | ALPN `h2` |
 | JSON API | any other connection: HTTP/1.1 | ALPN `http/1.1` |
 | the caller is | the kernel's uid and gid of the connecting process | the one SPIFFE ID of the verified client certificate |
@@ -215,8 +215,10 @@ A connection from a caller that **no** profile lists is closed before a byte of 
 no answer at all. On the socket the connection is closed as it is accepted (gRPC waits for a connection until its
 deadline; HTTP sees the connection closed). On the network the TLS handshake refuses it with a `bad_certificate`
 alert; the Go library and `cipheron client` turn that alert into `PERMISSION_DENIED` (`ErrPermissionDenied`) at once,
-over gRPC and HTTP, when it is authenticated — TLS 1.3, read after the server proved its certificate — and treat it
-as a connection failure otherwise (TLS 1.2). **Why so early:** a process no profile lists learns nothing at all, not
+over gRPC and HTTP, when it is authenticated — read after the server proved its certificate — and treat it
+as a connection failure otherwise (an alert during the handshake). Every network connection is TLS 1.3 with the
+post-quantum hybrid key exchange X25519MLKEM768, both sides: a TLS 1.2 or classical-only peer is refused in the
+handshake. **Why so early:** a process no profile lists learns nothing at all, not
 even which profiles exist or which operations they offer, and cannot make cipheron spend work on its requests.
 
 ## The RPCs

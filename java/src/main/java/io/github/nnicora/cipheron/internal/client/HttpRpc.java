@@ -50,17 +50,17 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
-import javax.net.ssl.TrustManager;
 
 /**
  * The JSON API over HTTP/1.1 ({@code internal/client/dial.go}, {@code DialHTTP}): {@code POST
  * /v1/cipher/{profile}/{op}} with a proto3 JSON body, {@code Content-Type: application/json} and the request id as
- * {@code Grpc-Metadata-X-Request-Id}, on keep-alive connections: over the network, mutual TLS 1.3 offering ALPN
- * {@code http/1.1} alone, no proxy, no redirect, and cipheron's refusal of this client's certificate read as such
+ * {@code Grpc-Metadata-X-Request-Id}, on keep-alive connections: over the network, mutual TLS 1.3 with the
+ * post-quantum hybrid X25519MLKEM768 only ({@link TlsPolicy}: a server that offers less fails the call UNAVAILABLE,
+ * naming why) offering ALPN {@code http/1.1} alone, no proxy, no redirect, and cipheron's refusal of this client's
+ * certificate read as such
  * ({@link CertificateRefusals}: Netty's TLS handler decodes the alert before the connection's end, so the call that
  * wrote on the connection reads the refusal); over the unix socket, each connection's server uid checked before its
  * first request. An idle connection is closed after {@link #IDLE_TIMEOUT}. At most {@code connections} calls run at
@@ -112,8 +112,7 @@ final class HttpRpc implements Rpc {
         }
         SSLContext ssl;
         try {
-            ssl = SSLContext.getInstance("TLSv1.3");
-            ssl.init(new KeyManager[] {keys}, new TrustManager[] {trust}, null);
+            ssl = new TlsPolicy().context(keys, trust);
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("cipheron: TLS: " + e.getMessage(), e);
         }
@@ -326,6 +325,12 @@ final class HttpRpc implements Rpc {
             if (refused != null) {
                 throw GrpcRpc.certificateRefused(refused, requestId);
             }
+            TlsPolicy.Refusal tls = TlsPolicy.find(cause);
+            if (tls != null) {
+                // The TLS policy refused the connection: UNAVAILABLE, naming why (it is not a definitive refusal).
+                throw new RpcFailure(14, "cipheron: " + tls.getMessage(), null, null, null, false, false, requestId,
+                        tls);
+            }
             throw failure(14, "cipheron: " + cause.getMessage(), requestId);
         } finally {
             if (c != null) {
@@ -384,7 +389,8 @@ final class HttpRpc implements Rpc {
     }
 
     /**
-     * The client side of the network's TLS: 1.3 only, ALPN {@code http/1.1} alone (on cipheron's network listener h2 is
+     * The client side of the network's TLS: 1.3 only with X25519MLKEM768 (the engine holds it whatever is set here),
+     * ALPN {@code http/1.1} alone (on cipheron's network listener h2 is
      * its gRPC server, which a JSON request does not reach), the server's host name checked unless the trust manager
      * checks its SPIFFE id instead, and no handshake timeout of its own: the call's deadline bounds it.
      */

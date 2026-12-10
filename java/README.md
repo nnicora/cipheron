@@ -24,13 +24,17 @@ expresses them.
 - Coordinates `io.github.nnicora:cipheron`, package `io.github.nnicora.cipheron`, module `io.github.nnicora.cipheron`
   (it runs on the class path or the module path). The library is not published to a repository yet: build it from this
   directory (`./mvnw install`) and depend on `0.1.0-SNAPSHOT`.
-- Runtime dependencies: grpc-java (Netty), protobuf-java and protobuf-java-util, Google's common protos, Gson. No
-  cryptography library: every primitive is the JDK's (JCA), and HPKE (RFC 9180) is written on them and held to the
-  RFC's own test vectors.
+- Runtime dependencies: grpc-java (Netty), protobuf-java and protobuf-java-util, Google's common protos, Gson, and
+  Bouncy Castle's TLS stack (`bctls-jdk18on` and `bcprov-jdk18on` 1.87, pinned). Bouncy Castle serves the network
+  path's TLS only: the JDK's own JSSE offers no ML-KEM key exchange. Its providers are used by instance, never
+  installed (`Security` is not touched). Every other primitive is the JDK's (JCA), and HPKE (RFC 9180) is written on
+  them and held to the RFC's own test vectors.
 
-**FIPS 140-3.** The Go library runs under the Go Cryptographic Module. The Java library uses the JDK's default
-providers (SunEC, SunJCE, SunJSSE), which are not FIPS-validated. The primitives (Ed25519, ECDH P-256, AES-256-GCM,
-SHA-256, HMAC-SHA256, TLS 1.3) are approved ones, and the library asks the JCA for each by its algorithm name, never
+**FIPS 140-3.** The Go library runs under the Go Cryptographic Module. The Java library is not FIPS-validated. Its
+network TLS runs on Bouncy Castle's general (non-FIPS) jars: the FIPS line (`bc-fips` 2.1, `bctls-fips`) has no ML-KEM,
+so no validated module offers the hybrid key exchange cipheron requires yet; ML-KEM arrives with `bc-fips` 2.2, in
+early access. The rest uses the JDK's default providers (SunEC, SunJCE). The primitives (Ed25519, ECDH P-256,
+AES-256-GCM, SHA-256, HMAC-SHA256) are approved ones, and the library asks the JCA for each by its algorithm name, never
 naming a provider: the provider order the JDK is configured with (`java.security`) decides which one serves it. A
 FIPS deployment configures a validated provider there, which is outside this library, and has not been tested with
 it.
@@ -57,7 +61,8 @@ In a pod with the cipheron-sidecar chart, the environment it sets is enough:
 CipheronClient c = CipheronClient.builder("").environment().build();
 ```
 
-Over the network (mutual TLS 1.3, the server checked by its SPIFFE id or host name):
+Over the network (mutual TLS 1.3 with the post-quantum hybrid X25519MLKEM768, the server checked by its SPIFFE id or
+host name):
 
 ```java
 CipheronClient c = CipheronClient.builder("cipheron.payments.svc:8443")
@@ -94,7 +99,7 @@ Requests are sealed to the profile's HPKE key (bound to the request key) and sig
 | builder method | what it does |
 | --- | --- |
 | `serverUid(uid)` / `anyServer()` | the socket's server check (one of the two is required on a socket) |
-| `tlsFiles(cert, key, ca)` | the network's mutual TLS; the client pair is re-read on every handshake |
+| `tlsFiles(cert, key, ca)` | the network's mutual TLS; the client pair is re-read on every handshake; an RSA client key, an RSA certificate of the client's chain (its leaf or an intermediate), or an RSA CA in the CA file, below 2048 bits is refused by name (NIST SP 800-131A; the minimum is 2048), and a renewal to one keeps the last good pair; EC and Ed25519 keys are read as they are |
 | `serverSpiffeId(id)` | checks the server by its SPIFFE id instead of its host name |
 | `requestKeyFile(path)` / `requestKey(key)` | the Ed25519 request key (required on the network); the file must be private (`chmod 600`) |
 | `profileFingerprint(profile, fp)` | pins a profile's identity |
@@ -137,9 +142,10 @@ Every failure is a `CipheronException` (unchecked); act on its class, never on i
 
 | exception | meaning |
 | --- | --- |
-| `ServerIdentityException` (`ServerKeyChangedException`, `PinRequiredException`) | not the profile's cipheron: a pin that does not match, an answer that does not verify, a socket served by another uid, a server certificate that does not check |
+| `ServerIdentityException` (`ServerKeyChangedException`, `PinRequiredException`) | not the profile's cipheron: a pin that does not match, an answer that does not verify, a socket served by another uid, a server certificate that does not check, a server chain (its leaf, an intermediate or the root it verifies through) holding an RSA key below 2048 bits (`TLS handshake refused (rsa_modulus_too_small)`) |
 | `PermissionDeniedException` | cipheron refused the caller; it names no cause, on purpose |
 | `CertificateRefusedException` (a `PermissionDeniedException`) | on the network, cipheron refused this client's **certificate** in the TLS handshake (an identity no profile lists or outside its trust bundle's scope, a chain that does not verify), told by an authenticated TLS 1.3 alert: the calls on that connection fail at once instead of waiting for their deadlines; it does not stick, the next call tries a new connection |
+| `UnavailableException`, `DeadlineExceededException` naming `TLS handshake refused (tls_version_below_1_3)` or `(no_hybrid_key_exchange)` | on the network, the server offers no TLS 1.3, or no X25519MLKEM768 key exchange: this client offers TLS 1.3 with X25519MLKEM768 only, checks the negotiated key exchange after every handshake, and never falls back. Over the JSON API the call fails at once (`UnavailableException`); over gRPC it waits, as for a server not up, and the failure at its deadline names the last refusal, as the Go library does |
 | `InvalidInputException` (`TenantKeyException`, `AssociatedDataException`, `SegmentedException`, `KeyStatementException`, `JsonFieldException`, `InvalidKeyListException`) | the input is not one cipheron accepts |
 | `KeyVersionUnavailableException` | the master version is not on this replica: not corruption |
 | `UnavailableException` (`BusyException`, `NoWriterException`, `ProfileSealedException`) | retry later or on another replica (`retryAfter()`) |
@@ -158,7 +164,10 @@ limits when it refused a batch as too large for them.
   RFC 5869's, the frozen set through the public API) and the integration tests against `cipherontest`'s fake cipheron,
   served by the Go harness in [harness](harness): every operation over the socket and mutual TLS, by gRPC and by the
   JSON API, the fake's impostor modes, its refusals, cipheron refusing the client's certificate, signing-key rotation
-  and revocation, the pins directory's reload. The tests run on the module path, as the module.
+  and revocation, the pins directory's reload, the negotiated key exchange (X25519MLKEM768, read from Go's side of
+  the handshake) and servers below the policy (X25519 only, TLS 1.2 only) refused by name, and the RSA floor of the server's chain
+  (RSA-1024 leaf, intermediate, root; a cross-signed chain passing through its RSA-2048 root), of the CA file and of the
+  client's own chain. The tests run on the module path, as the module.
 
 The integration tests build the harness with the Go toolchain; without Go they are skipped.
 

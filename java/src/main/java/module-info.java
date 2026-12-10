@@ -34,4 +34,8 @@ module io.github.nnicora.cipheron {
     // google.rpc.Status, ErrorInfo and RetryInfo. The jar declares no module name: this one is its file name's,
     // which a renamed or repackaged jar would change.
     requires proto.google.common.protos;
+    // The network path's TLS: Bouncy Castle's JSSE provider (bctls) on its JCA provider (bcprov), for TLS 1.3 with
+    // the post-quantum hybrid X25519MLKEM768. Both are named modules; bctls reads bcutil itself.
+    requires org.bouncycastle.provider;
+    requires org.bouncycastle.tls;
 }
