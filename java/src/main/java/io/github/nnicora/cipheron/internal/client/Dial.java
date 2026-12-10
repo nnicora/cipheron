@@ -31,7 +31,6 @@ public final class Dial {
 
     /** A client of {@code plan}: its connections are made on the first call, not here. */
     public static Core dial(Plan plan) {
-        IdentityState id = new IdentityState();
         int n = plan.connections() > 0 ? plan.connections()
                 : plan.http() ? Plan.DEFAULT_HTTP_CONNECTIONS : Plan.DEFAULT_CONNECTIONS;
         Rpc[] rpcs = new Rpc[plan.http() ? 1 : n];
@@ -48,7 +47,7 @@ public final class Dial {
                 } catch (CertificateException e) {
                     throw new GeneralSecurityException("cipheron CA file " + plan.caFile() + ": " + e.getMessage(), e);
                 }
-                trust = new Tls.ServerTrust(cas, plan.serverSpiffeId(), id);
+                trust = new Tls.ServerTrust(cas, plan.serverSpiffeId());
             } catch (GeneralSecurityException | java.io.IOException e) {
                 throw new IllegalArgumentException("cipheron: TLS files: " + e.getMessage(), e);
             }
@@ -56,11 +55,11 @@ public final class Dial {
         try {
             for (int i = 0; i < rpcs.length; i++) {
                 if (plan.http()) {
-                    rpcs[i] = HttpRpc.create(plan, keys, trust, id, n);
+                    rpcs[i] = HttpRpc.create(plan, keys, trust, n);
                 } else if (plan.endpoint().isSocket()) {
-                    rpcs[i] = GrpcRpc.socket(plan.endpoint().socket(), plan.serverUid(), id, plan.maxMessage());
+                    rpcs[i] = GrpcRpc.socket(plan.endpoint().socket(), plan.serverUid(), plan.maxMessage());
                 } else {
-                    rpcs[i] = GrpcRpc.network(plan.endpoint().authority(), keys, trust, id, plan.maxMessage());
+                    rpcs[i] = GrpcRpc.network(plan.endpoint().authority(), keys, trust, plan.maxMessage());
                 }
             }
         } catch (RuntimeException e) {
@@ -71,7 +70,15 @@ public final class Dial {
             }
             throw e;
         }
-        return new Core(plan, rpcs, id);
+        return new Core(plan, rpcs);
+    }
+
+    /**
+     * Why {@code uid} names no one in particular as a socket server's uid, or null (the builder's check of
+     * {@code serverUid}: {@link PeerCheck#refusedUid}).
+     */
+    public static String refusedServerUid(long uid) {
+        return PeerCheck.refusedUid(uid);
     }
 
     /** The public exception of one batch item's refusal (no transport behind it: its code and reason alone). */
@@ -119,14 +126,8 @@ public final class Dial {
             return new CertificateRefusedException("cipheron: permission denied: " + f.statusMessage(), f);
         }
         int code = f.code();
-        boolean cut = code == RpcFailure.CANCELLED || code == RpcFailure.DEADLINE_EXCEEDED
-                || code == Refusals.UNAVAILABLE;
         if (core.closed() && !call.ended() && (code == RpcFailure.CANCELLED || code == Refusals.UNAVAILABLE)) {
             return new ClosedException("cipheron: the client is closed: " + f.statusMessage(), f);
-        }
-        Throwable last = core.lastIdentityFailure();
-        if (last != null && cut) {
-            return new ServerIdentityException("cipheron: not the profile's cipheron: " + last.getMessage(), f);
         }
         String msg = f.statusMessage();
         switch (code) {

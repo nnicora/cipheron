@@ -1,6 +1,7 @@
 package io.github.nnicora.cipheron;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -65,18 +66,49 @@ class EnvironmentTest {
         }
     }
 
+    /** Tells of {@code pins_reload_failed}, as "profile/kind". */
+    private static final class Told implements java.util.function.BiConsumer<String, String> {
+        private final java.util.List<String> got = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        @Override
+        public void accept(String profile, String kind) {
+            got.add(profile + "/" + kind);
+        }
+
+        long count(String what) {
+            return got.stream().filter(what::equals).count();
+        }
+    }
+
+    /**
+     * The pins directory is live, and fails closed (deep revision 2026-12-10, CL-4; {@code livepins_test.go}): a
+     * fingerprint pinned for a profile never changes — an update that pins another is not applied, reported once —
+     * and a profile whose file disappears keeps its pin, reported once with the profile; a good update applies again.
+     */
     @Test
-    void aRotatedPinIsAdoptedWithoutARestart(@TempDir Path dir) throws Exception {
+    void theLivePinsNeverChangeOrDropAPinnedFingerprint(@TempDir Path dir) throws Exception {
         pins(dir, fake.fingerprint("ledger"));
+        Told told = new Told();
         try (CipheronClient c = CipheronClient.builder(fake.socket()).serverUid(fake.uid()).pinsDir(dir)
-                .pinsReloadInterval(Duration.ofMillis(100)).defaultTimeout(Duration.ofSeconds(10)).build()) {
+                .observer(told).pinsReloadInterval(Duration.ofMillis(50)).defaultTimeout(Duration.ofSeconds(10))
+                .build()) {
             assertArrayEquals(DATA, c.decrypt("ledger", c.encrypt("ledger", DATA)));
+            pins(dir, "sha256:" + "0".repeat(64)); // another identity for a profile already pinned
+            Thread.sleep(500);
+            assertArrayEquals(DATA, c.decrypt("ledger", c.encrypt("ledger", DATA)), "another fingerprint applied");
+            assertEquals(1, told.count("/pins_reload_failed"), "reported once per distinct failure: " + told.got);
+            Files.delete(dir.resolve("ledger.fingerprint")); // the pin file disappears: the pin stays
+            Thread.sleep(500);
+            assertEquals(1, told.count("ledger/pins_reload_failed"), "a kept pin reported once: " + told.got);
+            // The pin kept is the fingerprint, not "no pin": another identity for the profile is still not applied.
             pins(dir, "sha256:" + "0".repeat(64));
-            Thread.sleep(600);
-            assertThrows(ServerIdentityException.class, () -> c.encrypt("ledger", DATA));
-            pins(dir, fake.fingerprint("ledger"));
-            Thread.sleep(600);
+            Thread.sleep(500);
+            assertArrayEquals(DATA, c.decrypt("ledger", c.encrypt("ledger", DATA)), "a kept pin was dropped");
+            assertEquals(2, told.count("/pins_reload_failed"), "the failure, after a read applied: " + told.got);
+            pins(dir, fake.fingerprint("ledger")); // back: the same pin, nothing more to report
+            Thread.sleep(300);
             assertArrayEquals(DATA, c.decrypt("ledger", c.encrypt("ledger", DATA)));
+            assertEquals(3, told.got.size(), "reported again: " + told.got);
         }
     }
 

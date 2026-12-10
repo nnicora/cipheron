@@ -27,6 +27,7 @@ package cipherontest
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/hpke"
@@ -279,8 +280,9 @@ func (f Fault) answer() error {
 // MaxMessageBytes is the largest message the fake accepts or sends.
 const MaxMessageBytes = 96 << 20
 
-// skew is how far a request's timestamp may be from the fake's clock.
-const skew = 30 * time.Second
+// defaultMaxSkew is how far a request's timestamp may be from the fake's clock unless SetMaxSkew says otherwise:
+// cipheron's default maxSkew.
+const defaultMaxSkew = 30 * time.Second
 
 // KeyVersionUnavailable is the fake's INVALID_ARGUMENT message for a ciphertext of a master key version it does not
 // list (RetireVersion) — cipheron's.
@@ -551,7 +553,8 @@ type Server struct {
 	requestKeys map[string]ed25519.PublicKey
 	grants      map[string]map[transport.Operation]bool // Grant: a profile absent grants every operation
 	nonces      map[string]bool
-	start       time.Time // the instant the fake's "process" started (New, Restart): the start barrier (checkAuth)
+	start       time.Time     // the instant the fake's "process" started (New, Restart): the start barrier (checkAuth)
+	maxSkew     time.Duration // SetMaxSkew; 0: defaultMaxSkew
 	mode        Mode
 	fault       Fault // every call but PublicKey (Fail)
 	keysFault   Fault // PublicKey (FailPublicKey)
@@ -986,6 +989,9 @@ func (s *Server) checkAuth(profile string, op transport.Operation, nonce []byte,
 		return status.Error(codes.PermissionDenied, "permission denied")
 	}
 	ts := time.UnixMilli(auth.GetTimestampMs())
+	s.mu.Lock()
+	skew := cmp.Or(s.maxSkew, defaultMaxSkew)
+	s.mu.Unlock()
 	if time.Since(ts).Abs() > skew || !transport.EachRequestTranscript(s.formats, profile, op, auth.GetTimestampMs(), nonce, digest,
 		func(tr []byte) bool { return transport.VerifyRequest(key, tr, auth.GetSignature()) == nil }) {
 		s.authRefused.Add(1)
@@ -1026,6 +1032,16 @@ func (s *Server) Restart(start time.Time) {
 	defer s.mu.Unlock()
 	s.start = start
 	s.nonces = map[string]bool{}
+}
+
+// SetMaxSkew makes the fake refuse a request whose timestamp is more than d from its clock (PERMISSION_DENIED, before
+// its start barrier), as cipheron's maxSkew does; 0 is cipheron's default, 30 seconds. A test of what a client does across a wait
+// longer than the skew (a request signed when it is sent, not when it is built) sets a short one instead of waiting
+// out cipheron's 30 seconds.
+func (s *Server) SetMaxSkew(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maxSkew = d
 }
 
 // startingAnswer is cipheron's start barrier refusal of a request signed wait before the start.
@@ -1639,9 +1655,14 @@ func (s *Server) Encrypt(ctx context.Context, r *cipheronv1.EncryptRequest) (*ci
 		return nil, errAssociatedData() // before anything is opened, as cipheron
 	}
 	// Bound to the requester as cipheron binds it (transport.RequestSealInfo): the profile's required request key, or
-	// none when the profile requires none.
-	pt, err := transport.OpenRequestPayload(s.formats, k.hpke, profile, transport.OpEncrypt, tenant, key, r.GetEnc(),
-		r.GetSealedPlaintext())
+	// none when the profile requires none. In two steps, as cipheron opens it: the recipients set up from the private
+	// key, the payload opened after (transport.RequestRecipients).
+	recipients, err := transport.NewRequestRecipients(s.formats, k.hpke, profile, transport.OpEncrypt, tenant, key,
+		r.GetEnc())
+	var pt []byte
+	if err == nil {
+		pt, err = recipients.Open(r.GetSealedPlaintext())
+	}
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "the sealed plaintext could not be opened")
 	}

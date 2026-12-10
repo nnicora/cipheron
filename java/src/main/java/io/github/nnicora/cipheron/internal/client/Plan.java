@@ -1,7 +1,6 @@
 package io.github.nnicora.cipheron.internal.client;
 
 import java.nio.file.Path;
-import java.security.PrivateKey;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -18,7 +17,7 @@ import java.util.function.BiConsumer;
  * @param keyFile its private key (network)
  * @param caFile the CAs the server is checked against (network)
  * @param serverSpiffeId the server's SPIFFE id, or null to check its host name
- * @param requestKey the Ed25519 request key, or null
+ * @param requestKey the client's copy of its Ed25519 request key, or null (wiped when the client closes)
  * @param requestPublicKey its raw 32-byte public key, or null
  * @param fingerprints the pinned profile identities
  * @param contextPins the pinned key-context digests per profile
@@ -34,7 +33,7 @@ import java.util.function.BiConsumer;
  * @param defaultTimeout a call's deadline unless it names one
  */
 public record Plan(Endpoint endpoint, boolean http, Long serverUid, Path certFile, Path keyFile, Path caFile,
-        String serverSpiffeId, PrivateKey requestKey, byte[] requestPublicKey, Map<String, String> fingerprints,
+        String serverSpiffeId, RequestKey requestKey, byte[] requestPublicKey, Map<String, String> fingerprints,
         Map<String, List<String>> contextPins, Map<String, List<String>> writerPins, Map<String, String> tenantPins,
         boolean requirePins, Path pinsDir, int maxMessage, int connections, Duration keysMaxAge, Retry retry,
         BiConsumer<String, String> observer, Duration defaultTimeout) {

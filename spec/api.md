@@ -211,14 +211,16 @@ JSON API conventions:
   `undeclaredMaxRequestBytes` instead;
 - an error is a JSON `google.rpc.Status` (`code`, `message`, `details`), with the HTTP status of its gRPC code.
 
-A connection from a caller that **no** profile lists is closed before a byte of a request is read: such a caller gets
-no answer at all. On the socket the connection is closed as it is accepted (gRPC waits for a connection until its
-deadline; HTTP sees the connection closed). On the network the TLS handshake refuses it with a `bad_certificate`
+A caller that **no** profile lists learns nothing but that refusal. On the socket every request on its connection is
+answered `PERMISSION_DENIED` — byte for byte the answer a listed caller gets for a profile that does not exist, over
+gRPC and HTTP — before its message or body is read; cipheron answers so on at most 8 such connections at once, each
+closed after 5 seconds, and closes one more at accept, unanswered (a client then waits for a connection, as for a
+cipheron that is restarting). On the network the TLS handshake refuses it with a `bad_certificate`
 alert; the Go library and `cipheron client` turn that alert into `PERMISSION_DENIED` (`ErrPermissionDenied`) at once,
 over gRPC and HTTP, when it is authenticated — read after the server proved its certificate — and treat it
 as a connection failure otherwise (an alert during the handshake). Every network connection is TLS 1.3 with the
 post-quantum hybrid key exchange X25519MLKEM768, both sides: a TLS 1.2 or classical-only peer is refused in the
-handshake. **Why so early:** a process no profile lists learns nothing at all, not
+handshake. **Why so early:** a process no profile lists learns nothing else, not
 even which profiles exist or which operations they offer, and cannot make cipheron spend work on its requests.
 
 ## The RPCs

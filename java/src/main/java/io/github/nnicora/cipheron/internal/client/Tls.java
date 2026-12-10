@@ -114,22 +114,25 @@ final class Tls {
 
     /**
      * The server check: PKIX against the configured CAs only, then the host name (gRPC asks the engine for HTTPS
-     * endpoint identification) or the SPIFFE id, then the RSA floor of the chain it verified ({@link RsaFloor}); a
-     * failure is recorded as the identity refusal.
+     * endpoint identification) or the SPIFFE id, then the RSA floor of the chain it verified ({@link RsaFloor}). A
+     * failure is an identity refusal ({@link Refused}); every outcome goes to the check's reporter
+     * ({@link #reporting}: a gRPC connection's {@link AttemptWatch}), none by default (the JSON API reads the refusal
+     * from the call's own failure).
      */
     static final class ServerTrust extends X509ExtendedTrustManager {
         private final X509ExtendedTrustManager pkix;
         private final String spiffeId;
-        private final IdentityState id;
-        private final Set<TrustAnchor> anchors = new LinkedHashSet<>(); // the CA file's order
+        private final java.util.function.Consumer<Throwable> report;
+        private final Set<TrustAnchor> anchors; // the CA file's order
 
-        ServerTrust(Collection<X509Certificate> cas, String spiffeId, IdentityState id) throws GeneralSecurityException {
+        ServerTrust(Collection<X509Certificate> cas, String spiffeId) throws GeneralSecurityException {
             KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
             try {
                 ks.load(null, null);
             } catch (java.io.IOException e) {
                 throw new GeneralSecurityException(e);
             }
+            anchors = new LinkedHashSet<>();
             int i = 0;
             for (X509Certificate ca : cas) {
                 ks.setCertificateEntry("ca" + i++, ca);
@@ -148,7 +151,19 @@ final class Tls {
             }
             this.pkix = found;
             this.spiffeId = spiffeId;
-            this.id = id;
+            this.report = r -> { };
+        }
+
+        private ServerTrust(ServerTrust base, java.util.function.Consumer<Throwable> report) {
+            this.pkix = base.pkix;
+            this.spiffeId = base.spiffeId;
+            this.anchors = base.anchors;
+            this.report = report;
+        }
+
+        /** The same check, reporting every outcome to {@code report}: the refusal, or null when the server checked. */
+        ServerTrust reporting(java.util.function.Consumer<Throwable> report) {
+            return new ServerTrust(this, report);
         }
 
         @Override
@@ -162,11 +177,12 @@ final class Tls {
                     checkSpiffe(chain[0]);
                 }
                 RsaFloor.checkServer(chain, anchors);
-                id.clear();
             } catch (CertificateException e) {
-                id.failed(e);
-                throw e;
+                Refused r = new Refused(e);
+                report.accept(r);
+                throw r;
             }
+            report.accept(null);
         }
 
         @Override
@@ -220,6 +236,25 @@ final class Tls {
         @Override
         public X509Certificate[] getAcceptedIssuers() {
             return pkix.getAcceptedIssuers();
+        }
+    }
+
+    /** The server check's refusal: the server is not the profile's cipheron (an identity refusal). */
+    static final class Refused extends CertificateException {
+        private static final long serialVersionUID = 1L;
+
+        Refused(CertificateException cause) {
+            super(cause.getMessage(), cause);
+        }
+
+        /** The refusal in {@code t}'s cause chain, or null. */
+        static Refused find(Throwable t) {
+            for (int i = 0; t != null && i < 16; t = t.getCause(), i++) {
+                if (t instanceof Refused r) {
+                    return r;
+                }
+            }
+            return null;
         }
     }
 }

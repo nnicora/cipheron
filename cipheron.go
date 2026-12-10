@@ -157,7 +157,9 @@
 //     context.Canceled themselves; errors.Is and == both match). An answer cipheron gave (a refusal, a size) is
 //     still reported as such when the context ended at the same moment; and a context that ended is not the answer
 //     when the server was refused for its identity (ErrServerIdentity, not a timeout) or cipheron refused this
-//     client's certificate (ErrPermissionDenied);
+//     client's certificate (ErrPermissionDenied). One more exception: a call that waited for a connection whose last
+//     attempt was refused for the TLS policy (a server that speaks only TLS 1.2, or classical key exchanges only)
+//     returns an error that IS the context's (errors.Is; == does not match) and names that refusal;
 //   - an answer of a kind this package has no value for — a status code cipheron does not use — is an error that
 //     wraps it, and none of the values.
 //
@@ -613,9 +615,10 @@ func WithTLSFiles(certFile, keyFile, caFile string) Option {
 
 // WithTLSConfig is the client's TLS for a network address, for a caller that already has a configuration —
 // such as go-spiffe's Workload API configurations. It must present a client certificate (a non-empty chain
-// with its private key, or GetClientCertificate) and verify the server with its own roots (RootCAs) or its own
-// verification (VerifyConnection, VerifyPeerCertificate): a configuration that would fall back on the system's
-// roots is refused. It is cloned. Its TLS versions and key exchanges are not kept: every connection is TLS 1.3
+// with its private key, or GetClientCertificate) and verify the server with its own roots (RootCAs), or turn
+// crypto/tls's verification off (InsecureSkipVerify) and verify the server fully itself (VerifyConnection,
+// VerifyPeerCertificate): a configuration that would fall back on the system's roots is refused — one without
+// RootCAs and without InsecureSkipVerify too, whatever callbacks it has (crypto/tls runs them after that fallback). It is cloned. Its TLS versions and key exchanges are not kept: every connection is TLS 1.3
 // only with the post-quantum hybrid X25519MLKEM768, as cipheron's listener requires, and a server that offers less
 // is refused in the handshake.
 func WithTLSConfig(cfg *tls.Config) Option { return opt(client.WithTLS(cfg)) }
@@ -1217,6 +1220,12 @@ func mapErr(ctx context.Context, err error) error {
 		lead = ErrInternal
 	case codes.DeadlineExceeded, codes.Canceled:
 		if ctxErr := callerEnded(ctx); ctxErr != nil {
+			if refusal := client.PolicyRefusalOf(err); refusal != nil {
+				// The call waited for a connection whose last attempt the TLS policy refused: still the context's
+				// error (errors.Is), naming why no connection came up.
+				return &answered{kind: ctxErr, msg: ctxErr.Error() + "; the last connection attempt: " + refusal.Error(),
+					err: err}
+			}
 			return ctxErr
 		}
 		// Not this call's context: a deadline or a cancellation of gRPC's own, or of the server's.

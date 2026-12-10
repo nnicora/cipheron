@@ -11,6 +11,9 @@ package main
 //	cross              an RSA-2048 leaf under an RSA-2048 intermediate cross-signed by an RSA-1024 root and by an
 //	                   RSA-2048 root: the server presents the leaf and both intermediates, the CA file holds both
 //	                   roots — one of its two verified chains passes
+//	otherName          an RSA-2048 leaf under the RSA-2048 intermediate and root, for another server: it names
+//	                   otherServerName and otherServerID only — the client must refuse it by host name and by SPIFFE
+//	                   id (deep revision 2026-12-10, CL-9)
 //
 // The client chains, written as files only (certFile, keyFile), which the client must refuse at load when any RSA
 // key in them is below 2048 bits:
@@ -66,6 +69,14 @@ const (
 	kindCA certKind = iota
 	kindServer
 	kindClient
+	kindOtherServer
+)
+
+// otherServerName and otherServerID are what the otherName leaf names: neither the address the client dials nor
+// the fake's SPIFFE id.
+const (
+	otherServerName = "another-server.cipheron.test"
+	otherServerID   = "spiffe://cipheron.test/another-server"
 )
 
 // serveRSAChains makes the chains, serves each server chain on a gRPC and a JSON listener (configure is the
@@ -111,6 +122,7 @@ func serveRSAChains(tb *shim, fake *cipherontest.Server, clientCA *cipherontest.
 	crossBy2048 := cert("rsa-2048 cross-signed intermediate", kindCA, interKey, root2048, rootKey)
 	leaf2048 := cert("rsa-2048 leaf", kindServer, leafKey, inter2048, interKey)
 	leaf1024 := cert("rsa-1024 leaf", kindServer, k1024, inter2048, interKey)
+	leafOther := cert("rsa-2048 leaf of another server", kindOtherServer, leafKey, inter2048, interKey)
 	leafUnderInter1024 := cert("rsa-2048 leaf under the rsa-1024 intermediate", kindServer, leafKey, inter1024, k1024)
 	leafUnderRoot1024 := cert("rsa-2048 leaf under the rsa-1024 root", kindServer, leafKey, interUnder1024, interKey)
 	leafUnderCross := cert("rsa-2048 leaf under the cross-signed intermediate", kindServer, leafKey, crossBy1024,
@@ -125,6 +137,7 @@ func serveRSAChains(tb *shim, fake *cipherontest.Server, clientCA *cipherontest.
 	servers := map[string]rsaChain{
 		"ok":               {[]*x509.Certificate{leaf2048, inter2048}, leafKey, []*x509.Certificate{root2048}},
 		"leaf1024":         {[]*x509.Certificate{leaf1024, inter2048}, k1024, []*x509.Certificate{root2048}},
+		"otherName":        {[]*x509.Certificate{leafOther, inter2048}, leafKey, []*x509.Certificate{root2048}},
 		"intermediate1024": {[]*x509.Certificate{leafUnderInter1024, inter1024}, leafKey, []*x509.Certificate{root2048}},
 		"root1024":         {[]*x509.Certificate{leafUnderRoot1024, interUnder1024}, leafKey, []*x509.Certificate{root1024}},
 		"cross": {[]*x509.Certificate{leafUnderCross, crossBy1024, crossBy2048}, leafKey,
@@ -210,6 +223,15 @@ func rsaCert(cn string, kind certKind, key *rsa.PrivateKey, parent *x509.Certifi
 		tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
 		tmpl.DNSNames = []string{"localhost"}
 		tmpl.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}
+		tmpl.URIs = []*url.URL{id}
+	case kindOtherServer:
+		id, err := url.Parse(otherServerID)
+		if err != nil {
+			return nil, err
+		}
+		tmpl.KeyUsage = x509.KeyUsageDigitalSignature
+		tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		tmpl.DNSNames = []string{otherServerName}
 		tmpl.URIs = []*url.URL{id}
 	case kindClient:
 		id, err := url.Parse(clientID)

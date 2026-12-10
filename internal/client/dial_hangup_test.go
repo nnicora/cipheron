@@ -3,8 +3,9 @@
 package client
 
 // dial_hangup_test.go — a socket server that closed the connection before WithServerUID's check read its
-// credentials is not refused as the wrong server: cipheron closes, as it accepts it, a connection from a process no
-// profile lists, and Darwin then answers ENOTCONN for the peer's pid (peercred). Before errServerHungUp that race
+// credentials is not refused as the wrong server: cipheron closes, as it accepts it, a connection when it restarts or
+// beyond its caps (one more connection of a process no profile lists than it answers PERMISSION_DENIED on), and Darwin
+// then answers ENOTCONN for the peer's pid (peercred). Before errServerHungUp that race
 // failed the caller's calls with ErrServerIdentity instead of leaving them waiting until their deadline.
 
 import (

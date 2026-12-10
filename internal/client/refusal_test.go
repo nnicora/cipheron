@@ -246,7 +246,7 @@ func TestRefusalsEndWaitingCalls(t *testing.T) {
 	refusal := &refusedError{err: &net.OpError{Op: "remote error", Err: tls.AlertError(42)}}
 	r.refused(refusal)
 	<-ctx.Done()
-	if err := outcome(ctx, status.Error(codes.Canceled, "context canceled")); !errors.Is(err, refusal) ||
+	if err := outcome(ctx, nil, nil, status.Error(codes.Canceled, "context canceled")); !errors.Is(err, refusal) ||
 		status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("outcome: %v", err)
 	}

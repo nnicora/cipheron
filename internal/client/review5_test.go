@@ -76,7 +76,7 @@ func TestVerifyTellsAnUnknownKeyFromAForgedSignature(t *testing.T) {
 	pub2, priv2 := keyPair(t)
 	id1, id2 := transport.SigningKeyID(pub1), transport.SigningKeyID(pub2)
 	s.set(t, pub1, []ed25519.PublicKey{pub1})
-	c := newClient([]rpc{s}, newIdentityState(), &plan{maxMessage: 1 << 20})
+	c := newClient([]rpc{s}, &plan{maxMessage: 1 << 20})
 	ctx := context.Background()
 	if _, err := c.Keys(ctx, profile); err != nil {
 		t.Fatal(err)
@@ -162,7 +162,7 @@ func TestVerifyTellsAnUnknownKeyFromAForgedSignature(t *testing.T) {
 	// A Client whose first call in the profile is the Verify (what a one-shot verifier is): the list it fetched for
 	// that call is as new as a refresh would make it, so the answer is "it does not name it" — one fetch, and no
 	// "try again", which would be wrong.
-	one := newClient([]rpc{s}, newIdentityState(), &plan{maxMessage: 1 << 20})
+	one := newClient([]rpc{s}, &plan{maxMessage: 1 << 20})
 	calls = s.calls.Load()
 	ok, err = one.Verify(ctx, profile, doc, sig1, stranger)
 	if ok || !errors.Is(err, ErrUnknownSigningKey) || strings.Contains(err.Error(), "try again") ||
@@ -176,7 +176,7 @@ func TestVerifyTellsAnUnknownKeyFromAForgedSignature(t *testing.T) {
 	if _, err := one.Verify(ctx, profile, doc, sig1, stranger); !errors.Is(err, ErrUnknownSigningKey) || !strings.Contains(err.Error(), "try again") {
 		t.Fatalf("the same Client's second Verify: %v", err)
 	}
-	if ok, err := newClient([]rpc{s}, newIdentityState(), &plan{maxMessage: 1 << 20}).Verify(ctx, profile, doc, sig2, id2); !ok || err != nil {
+	if ok, err := newClient([]rpc{s}, &plan{maxMessage: 1 << 20}).Verify(ctx, profile, doc, sig2, id2); !ok || err != nil {
 		t.Fatalf("a fresh Client's Verify of a genuine signature: %v, %v", ok, err)
 	}
 
@@ -209,7 +209,7 @@ func TestATenantsVerify(t *testing.T) {
 	s, _, _ := newKeysServer(t, profile) // a derived profile
 	pub, priv := keyPair(t)
 	s.set(t, pub, []ed25519.PublicKey{pub})
-	c := newClient([]rpc{s}, newIdentityState(), &plan{maxMessage: 1 << 20})
+	c := newClient([]rpc{s}, &plan{maxMessage: 1 << 20})
 	ctx := context.Background()
 	acme, globex := c.Tenant(profile, "t_acme", nil), c.Tenant(profile, "t_globex", nil)
 	doc := []byte("consent v3")

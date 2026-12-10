@@ -482,6 +482,7 @@ func (s *Server) ServeTLS(tb testing.TB, leaf *Leaf, clientCA *CA) string
 func (s *Server) ServeTLSConfig(tb testing.TB, leaf *Leaf, clientCA *CA, configure func(*tls.Config)) string
 func (s *Server) SetBatchMaxBytes(n int64)
 func (s *Server) SetBatchMaxItems(n int)
+func (s *Server) SetMaxSkew(d time.Duration)
 func (s *Server) SetMode(m Mode)
 func (s *Server) SetWriteVersion(profile, version string)
 func (s *Server) Sign(_ context.Context, r *cipheronv1.SignRequest) (*cipheronv1.SignResponse, error)

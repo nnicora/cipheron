@@ -10,8 +10,8 @@ package client
 //     over the size limit is RESOURCE_EXHAUSTED with no details: not retried (it would be refused again);
 //   - UNAVAILABLE with CIPHERON_AUDIT_UNAVAILABLE, CIPHERON_PROFILE_SEALED, CIPHERON_NO_WRITER or CIPHERON_STARTING;
 //   - UNAVAILABLE with no ErrorInfo: the transport lost the connection, or the replica is draining (GOAWAY) — unless
-//     the connection's last attempt was refused for the server's identity (then it is ErrServerIdentity, never
-//     retried).
+//     the call never reached a server and every address of its connection refused the server's identity (then it is
+//     ErrServerIdentity, never retried: identity.go). An answer with cipheron's ErrorInfo is never relabelled.
 //
 // Nothing else is: ErrClosed, every error the client decides itself (ErrServerIdentity, ErrServerKeyChanged,
 // ErrContextDigest, ErrPinRequired, ErrBadResponse, ErrKeysStale, ErrTenancy, ErrTenantKey,
@@ -258,14 +258,8 @@ func (c *Client) transient(err error) (time.Duration, bool) {
 	if !ok {
 		return 0, false
 	}
-	class, rule := r.Classify()
-	switch {
-	case rule == transport.RetryNever:
+	if _, rule := r.Classify(); rule == transport.RetryNever {
 		return 0, false
-	case class == transport.ClassUnavailable:
-		// The transport's loss of the connection, or a draining replica — unless the last connection attempt was
-		// refused for the server's identity (finish answers that as ErrServerIdentity).
-		return delay, c.id == nil || c.id.last() == nil
 	}
 	return delay, true
 }

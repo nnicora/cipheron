@@ -426,7 +426,7 @@ func TestTheKeysMaximumAgeWithAnUnreachableServer(t *testing.T) {
 	s.id.Tenancy = transport.TenancyShared
 	pub, priv := keyPair(t)
 	s.set(t, pub, []ed25519.PublicKey{pub})
-	c := newClient([]rpc{s}, newIdentityState(), &plan{maxMessage: 1 << 20, keysMaxAge: MinKeysMaxAge})
+	c := newClient([]rpc{s}, &plan{maxMessage: 1 << 20, keysMaxAge: MinKeysMaxAge})
 	ctx := context.Background()
 	if _, err := c.Keys(ctx, profile); err != nil {
 		t.Fatal(err)

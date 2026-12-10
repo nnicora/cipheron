@@ -295,6 +295,8 @@ type harness struct {
 	fake   *cipherontest.Server
 	refuse *atomic.Bool
 	seen   *handshakes
+
+	release func() // holdPublicKey's, until releasePublicKey
 }
 
 func parseProfiles(s string) (names, kinds []string, err error) {
@@ -439,6 +441,19 @@ func (h *harness) apply(c command) (any, error) {
 			ops[i] = transport.Operation(o)
 		}
 		fake.Grant(c.Profile, ops...)
+	case "setMaxSkew":
+		fake.SetMaxSkew(time.Duration(c.N) * time.Millisecond)
+	case "holdPublicKey":
+		if h.release != nil {
+			return nil, errors.New("PublicKey is held already")
+		}
+		h.release = fake.HoldPublicKey()
+	case "releasePublicKey":
+		if h.release == nil {
+			return nil, errors.New("PublicKey is not held")
+		}
+		h.release()
+		h.release = nil
 	case "restart":
 		fake.Restart(time.Now().Add(time.Duration(c.N) * time.Millisecond))
 	case "setBatchMaxItems":

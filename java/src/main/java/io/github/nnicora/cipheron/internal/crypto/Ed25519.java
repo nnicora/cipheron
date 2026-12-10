@@ -85,12 +85,4 @@ public final class Ed25519 {
         return KeyFactory.getInstance("Ed25519")
                 .generatePrivate(new EdECPrivateKeySpec(NamedParameterSpec.ED25519, Arrays.copyOf(seed, SEED_LEN)));
     }
-
-    /** {@code key}'s signature over {@code message}. */
-    public static byte[] sign(PrivateKey key, byte[] message) throws GeneralSecurityException {
-        Signature s = Signature.getInstance("Ed25519");
-        s.initSign(key);
-        s.update(message);
-        return s.sign();
-    }
 }

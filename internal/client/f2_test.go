@@ -272,8 +272,8 @@ func forgedRefusal() error {
 	return status.Error(codes.FailedPrecondition, "a refusal forged after cipheron executed the request")
 }
 
-func (s forgeTap) Encrypt(ctx context.Context, r *cipheronv1.EncryptRequest) (*cipheronv1.EncryptResponse, error) {
-	resp, err := s.rpc.Encrypt(ctx, r)
+func (s forgeTap) Encrypt(ctx context.Context, a *sendAuth, r *cipheronv1.EncryptRequest) (*cipheronv1.EncryptResponse, error) {
+	resp, err := s.rpc.Encrypt(ctx, a, r)
 	s.n.encrypts.Add(1)
 	if err == nil && s.n.forge.Load() {
 		return nil, forgedRefusal()
@@ -281,8 +281,8 @@ func (s forgeTap) Encrypt(ctx context.Context, r *cipheronv1.EncryptRequest) (*c
 	return resp, err
 }
 
-func (s forgeTap) Decrypt(ctx context.Context, r *cipheronv1.DecryptRequest) (*cipheronv1.DecryptResponse, error) {
-	resp, err := s.rpc.Decrypt(ctx, r)
+func (s forgeTap) Decrypt(ctx context.Context, a *sendAuth, r *cipheronv1.DecryptRequest) (*cipheronv1.DecryptResponse, error) {
+	resp, err := s.rpc.Decrypt(ctx, a, r)
 	s.n.decrypts.Add(1)
 	if err == nil && s.n.forge.Load() {
 		return nil, forgedRefusal()
@@ -290,8 +290,8 @@ func (s forgeTap) Decrypt(ctx context.Context, r *cipheronv1.DecryptRequest) (*c
 	return resp, err
 }
 
-func (s forgeTap) CreateTenantKey(ctx context.Context, r *cipheronv1.CreateTenantKeyRequest) (*cipheronv1.CreateTenantKeyResponse, error) {
-	resp, err := s.rpc.CreateTenantKey(ctx, r)
+func (s forgeTap) CreateTenantKey(ctx context.Context, a *sendAuth, r *cipheronv1.CreateTenantKeyRequest) (*cipheronv1.CreateTenantKeyResponse, error) {
+	resp, err := s.rpc.CreateTenantKey(ctx, a, r)
 	s.n.creates.Add(1)
 	if err == nil && s.n.forge.Load() {
 		return nil, forgedRefusal()
@@ -299,8 +299,8 @@ func (s forgeTap) CreateTenantKey(ctx context.Context, r *cipheronv1.CreateTenan
 	return resp, err
 }
 
-func (s forgeTap) RewrapTenantKey(ctx context.Context, r *cipheronv1.RewrapTenantKeyRequest) (*cipheronv1.RewrapTenantKeyResponse, error) {
-	resp, err := s.rpc.RewrapTenantKey(ctx, r)
+func (s forgeTap) RewrapTenantKey(ctx context.Context, a *sendAuth, r *cipheronv1.RewrapTenantKeyRequest) (*cipheronv1.RewrapTenantKeyResponse, error) {
+	resp, err := s.rpc.RewrapTenantKey(ctx, a, r)
 	s.n.rewraps.Add(1)
 	if err == nil && s.n.forge.Load() {
 		return nil, forgedRefusal()

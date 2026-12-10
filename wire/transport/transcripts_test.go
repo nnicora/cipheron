@@ -275,3 +275,56 @@ func TestRequestSealInfoBindsTheRequester(t *testing.T) {
 		t.Fatalf("no key: %x", got)
 	}
 }
+
+// TestRequestRecipientsOpenWhatOpenRequestPayloadOpens (deep revision 2026-12-10, KC-1): the recipients set up from
+// the private key open, once the key is gone, exactly the payloads OpenRequestPayload opens — the requester's own,
+// under its seal info — and refuse with ErrOpen what it refuses: another requester's, another operation's, a payload
+// changed on the way, a malformed encapsulated key, no key.
+func TestRequestRecipientsOpenWhatOpenRequestPayloadOpens(t *testing.T) {
+	server, err := KEM().GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _, _ := ed25519.GenerateKey(nil)
+	b, _, _ := ed25519.GenerateKey(nil)
+	p := Release()
+	enc, sealed, err := Seal(server.PublicKey(), RequestSealInfo(p, "docs", OpEncrypt, "t_1", a), []byte("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := bytes.Clone(sealed)
+	changed[0] ^= 1
+	for name, c := range map[string]struct {
+		requester ed25519.PublicKey
+		op        Operation
+		enc       []byte
+		sealed    []byte
+		ok        bool
+	}{
+		"the requester's own":   {a, OpEncrypt, enc, sealed, true},
+		"another requester":     {b, OpEncrypt, enc, sealed, false},
+		"another operation":     {a, OpSign, enc, sealed, false},
+		"a changed payload":     {a, OpEncrypt, enc, changed, false},
+		"a short encapsulation": {a, OpEncrypt, enc[1:], sealed, false},
+		"no requester key":      {nil, OpEncrypt, enc, sealed, false},
+	} {
+		want, wantErr := OpenRequestPayload(p, server, "docs", c.op, "t_1", c.requester, c.enc, c.sealed)
+		var got []byte
+		r, gotErr := NewRequestRecipients(p, server, "docs", c.op, "t_1", c.requester, c.enc)
+		if gotErr == nil {
+			got, gotErr = r.Open(c.sealed)
+		}
+		if c.ok {
+			if wantErr != nil || gotErr != nil || string(want) != "payload" || string(got) != "payload" {
+				t.Errorf("%s: OpenRequestPayload %q %v, recipients %q %v", name, want, wantErr, got, gotErr)
+			}
+			continue
+		}
+		if !errors.Is(wantErr, ErrOpen) || !errors.Is(gotErr, ErrOpen) {
+			t.Errorf("%s: OpenRequestPayload %v, recipients %v; want ErrOpen from both", name, wantErr, gotErr)
+		}
+	}
+	if _, err := NewRequestRecipients(p, nil, "docs", OpEncrypt, "t_1", a, enc); !errors.Is(err, ErrOpen) {
+		t.Fatalf("no private key: %v", err)
+	}
+}

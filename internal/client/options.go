@@ -145,8 +145,11 @@ func WithAnyServer() Option {
 // WithTLS is the TLS configuration of a client of cipheron's network listener: it must present a client
 // certificate (Certificates, with a parsable leaf and a private key, or GetClientCertificate) whose one SPIFFE
 // ID a profile lists, and it must verify the server with roots of its own — RootCAs, for the hostname
-// verification or WithServerSPIFFEID — or with its own VerifyConnection or VerifyPeerCertificate. A
-// configuration that would verify the server against the system's roots, or not at all, is refused. The
+// verification or WithServerSPIFFEID — or turn crypto/tls's verification off (InsecureSkipVerify) and verify the
+// server fully itself, with its own VerifyConnection or VerifyPeerCertificate (go-spiffe's configurations do). A
+// configuration that would verify the server against the system's roots, or not at all, is refused — one without
+// RootCAs and without InsecureSkipVerify included, whatever callbacks it has: crypto/tls runs them after verifying
+// the chain against the system's roots, not instead. The
 // configuration is cloned; later changes to cfg do not reach the client. Required (or WithTLSFiles) with a
 // network address, refused with a socket.
 //
@@ -747,10 +750,15 @@ func verifyingClientTLS(cfg *tls.Config, serverSPIFFEID string) (*tls.Config, er
 	if err := checkClientCertificate(c); err != nil {
 		return nil, err
 	}
-	if c.RootCAs == nil && c.VerifyConnection == nil && c.VerifyPeerCertificate == nil {
-		return nil, errors.New("cipheron: the TLS configuration has no RootCAs and no verification of its own " +
-			"(VerifyConnection, VerifyPeerCertificate): the server would be verified against the system's roots, " +
-			"which any public CA's customer chains to. Give it the CA bundle cipheron's certificate is issued by")
+	if c.RootCAs == nil && !c.InsecureSkipVerify {
+		// crypto/tls verifies the chain against the system's roots when RootCAs is nil, and runs VerifyConnection and
+		// VerifyPeerCertificate AFTER that verification, not instead of it: a callback added to such a configuration
+		// still trusts every public CA's customer (CL-8, deep revision 2026-12-10). Only a configuration that turns
+		// crypto/tls's verification off (InsecureSkipVerify) and verifies the server itself (go-spiffe's) omits RootCAs.
+		return nil, errors.New("cipheron: the TLS configuration has no RootCAs and does not turn crypto/tls's " +
+			"verification off: the server would be verified against the system's roots, which any public CA's " +
+			"customer chains to, whatever VerifyConnection or VerifyPeerCertificate add. Give it the CA bundle " +
+			"cipheron's certificate is issued by, or InsecureSkipVerify with a full verification of its own")
 	}
 	if c.VerifyConnection != nil {
 		prev := c.VerifyConnection

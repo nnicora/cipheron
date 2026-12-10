@@ -137,6 +137,12 @@ func TestNewRefusesWhatCannotBeTrusted(t *testing.T) {
 	good := cipherontest.ClientTLS(t, ca, idApp, ca.Pool)
 	noRoots := good.Clone()
 	noRoots.RootCAs = nil
+	// CL-8 (deep revision 2026-12-10): a callback of its own does not stop crypto/tls verifying the chain against
+	// the system's roots when RootCAs is nil and InsecureSkipVerify is false — it runs after that verification.
+	noRootsVC := noRoots.Clone()
+	noRootsVC.VerifyConnection = func(tls.ConnectionState) error { return nil }
+	noRootsVPC := noRoots.Clone()
+	noRootsVPC.VerifyPeerCertificate = func([][]byte, [][]*x509.Certificate) error { return nil }
 	emptyCert := good.Clone()
 	emptyCert.Certificates = []tls.Certificate{{}}
 	noKey := good.Clone()
@@ -154,6 +160,10 @@ func TestNewRefusesWhatCannotBeTrusted(t *testing.T) {
 			[]cipheron.Option{cipheron.WithTLSConfig(good)}, "request key is required"},
 		"a configuration without RootCAs": {"127.0.0.1:8443",
 			[]cipheron.Option{cipheron.WithTLSConfig(noRoots), key}, "system's roots"},
+		"no RootCAs, with a VerifyConnection": {"127.0.0.1:8443",
+			[]cipheron.Option{cipheron.WithTLSConfig(noRootsVC), key}, "system's roots"},
+		"no RootCAs, with a VerifyPeerCertificate": {"127.0.0.1:8443",
+			[]cipheron.Option{cipheron.WithTLSConfig(noRootsVPC), key}, "system's roots"},
 		"an empty client certificate": {"127.0.0.1:8443",
 			[]cipheron.Option{cipheron.WithTLSConfig(emptyCert), key}, "client certificate is empty"},
 		"a client certificate without a key": {"127.0.0.1:8443",

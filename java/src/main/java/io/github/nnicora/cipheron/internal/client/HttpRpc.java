@@ -86,29 +86,25 @@ final class HttpRpc implements Rpc {
     private final SSLContext ssl;
     private final String hostHeader;
     private final EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
-    private final IdentityState id;
     private final int limit;
     private final Semaphore permits;
     private final Deque<Conn> idle = new ArrayDeque<>();
     private volatile boolean closed;
 
-    private HttpRpc(Endpoint endpoint, Long serverUid, SSLContext ssl, IdentityState id, int limit,
-            int connections) {
+    private HttpRpc(Endpoint endpoint, Long serverUid, SSLContext ssl, int limit, int connections) {
         this.endpoint = endpoint;
         this.serverUid = serverUid;
         this.ssl = ssl;
         // The socket's host is not dialled: it only has to be a valid one.
         this.hostHeader = endpoint.isSocket() ? "cipheron" : endpoint.authority();
-        this.id = id;
         this.limit = limit;
         this.permits = new Semaphore(connections, true);
     }
 
-    static HttpRpc create(Plan plan, Tls.FileKeyManager keys, Tls.ServerTrust trust, IdentityState id,
-            int connections) {
+    static HttpRpc create(Plan plan, Tls.FileKeyManager keys, Tls.ServerTrust trust, int connections) {
         int limit = (int) Math.min(Integer.MAX_VALUE, (long) plan.maxMessage() / 3 * 4 + (64 << 10));
         if (plan.endpoint().isSocket()) {
-            return new HttpRpc(plan.endpoint(), plan.serverUid(), null, id, limit, connections);
+            return new HttpRpc(plan.endpoint(), plan.serverUid(), null, limit, connections);
         }
         SSLContext ssl;
         try {
@@ -116,12 +112,12 @@ final class HttpRpc implements Rpc {
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("cipheron: TLS: " + e.getMessage(), e);
         }
-        return new HttpRpc(plan.endpoint(), null, CertificateRefusals.watching(ssl, null), id, limit, connections);
+        return new HttpRpc(plan.endpoint(), null, CertificateRefusals.watching(ssl, null), limit, connections);
     }
 
     @Override
-    public <Q extends Message, R extends Message> R call(Op<Q, R> op, Q request, String requestId, Instant deadline)
-            throws RpcFailure {
+    public <Q extends Message, R extends Message> R call(Op<Q, R> op, Q request, SendAuth auth, String requestId,
+            Instant deadline) throws RpcFailure {
         if (closed) {
             throw new RpcFailure(RpcFailure.CANCELLED, "the client is closed", null, null, null, false, false,
                     requestId, null);
@@ -129,12 +125,6 @@ final class HttpRpc implements Rpc {
         String profile = profileOf(request);
         String path = "/v1/cipher/" + URLEncoder.encode(profile, StandardCharsets.UTF_8).replace("+", "%20") + "/"
                 + op.route();
-        byte[] body;
-        try {
-            body = PRINTER.print(request).getBytes(StandardCharsets.UTF_8);
-        } catch (InvalidProtocolBufferException e) {
-            throw new IllegalStateException(e);
-        }
         Duration left = Duration.between(Instant.now(), deadline);
         if (left.isNegative() || left.isZero()) {
             throw failure(RpcFailure.DEADLINE_EXCEEDED, "the call's deadline passed", requestId);
@@ -149,13 +139,13 @@ final class HttpRpc implements Rpc {
             throw failure(RpcFailure.CANCELLED, "interrupted", requestId);
         }
         try {
-            return exchange(op, path, body, requestId, deadline);
+            return exchange(op, path, request, auth, requestId, deadline);
         } finally {
             permits.release();
         }
     }
 
-    private <Q extends Message, R extends Message> R exchange(Op<Q, R> op, String path, byte[] body,
+    private <Q extends Message, R extends Message> R exchange(Op<Q, R> op, String path, Q request, SendAuth auth,
             String requestId, Instant deadline) throws RpcFailure {
         if (closed) {
             throw new RpcFailure(RpcFailure.CANCELLED, "the client is closed", null, null, null, false, false,
@@ -165,7 +155,7 @@ final class HttpRpc implements Rpc {
         if (left.isNegative() || left.isZero()) {
             throw failure(RpcFailure.DEADLINE_EXCEEDED, "the call's deadline passed", requestId);
         }
-        Answer a = roundTrip(path, body, requestId, deadline);
+        Answer a = roundTrip(path, request, auth, requestId, deadline);
         int code = a.code();
         byte[] raw = a.body();
         if (raw.length > limit) {
@@ -267,15 +257,24 @@ final class HttpRpc implements Rpc {
 
     /**
      * One call, on an idle connection of the pool or a new one (on the socket, its server's uid checked before a byte
-     * is written; on the network, its server checked in the TLS handshake): one request, one answer. A connection whose
+     * is written; on the network, its server checked in the TLS handshake): one request, one answer. The request is
+     * signed ({@link SendAuth}) and written as JSON once the call has its connection — after its wait for one of the
+     * pool's connections and the dial — so its timestamp measures the transit, not the queueing. A connection whose
      * answer keeps it alive goes back to the pool; one that failed, timed out or was told to close is closed. The
      * request is never sent a second time.
      */
-    private Answer roundTrip(String path, byte[] body, String requestId, Instant deadline) throws RpcFailure {
+    private Answer roundTrip(String path, Message request, SendAuth auth, String requestId, Instant deadline)
+            throws RpcFailure {
         Conn c = takeIdle();
         try {
             if (c == null) {
                 c = connect(deadline, requestId);
+            }
+            byte[] body;
+            try {
+                body = PRINTER.print(auth == null ? request : auth.sign(request)).getBytes(StandardCharsets.UTF_8);
+            } catch (InvalidProtocolBufferException e) {
+                throw new IllegalStateException(e);
             }
             CompletableFuture<FullHttpResponse> answer = new CompletableFuture<>();
             c.pending = answer;
@@ -311,11 +310,17 @@ final class HttpRpc implements Rpc {
             Thread.currentThread().interrupt();
             throw failure(RpcFailure.CANCELLED, "interrupted", requestId);
         } catch (ExecutionException | RuntimeException e) {
-            Throwable last = id.last();
-            if (last != null) {
-                throw GrpcRpc.identity(last, requestId);
+            if (auth != null && auth.failure() != null) {
+                // The sign was refused (the client closed): that is the call's error.
+                throw auth.failure();
             }
             Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
+            // The server's identity refused on this call's own connection (its uid, its certificate): that attempt's
+            // refusal is this call's error, and no other call's (deep revision 2026-12-10, CL-2).
+            Throwable identity = c != null ? c.identityRefusal(cause) : Tls.Refused.find(cause);
+            if (identity != null) {
+                throw GrpcRpc.identity(identity, requestId);
+            }
             if (cause instanceof TooLongHttpContentException) {
                 // The aggregator's bound (limit + 1): an answer this client does not read.
                 throw new RpcFailure(8, "the answer is larger than " + limit + " bytes (maxMessageBytes)", null, null,
@@ -357,7 +362,8 @@ final class HttpRpc implements Rpc {
                 }
                 NioDomainSocketChannel ch = new NioDomainSocketChannel(sc);
                 if (serverUid != null) {
-                    ch.pipeline().addFirst(new PeerCheck(socket, serverUid, sc, id));
+                    ch.pipeline().addFirst(new PeerCheck(socket, serverUid, sc,
+                            r -> c.refusal = r == PeerCheck.HUNG_UP ? null : r));
                 }
                 return ch;
             });
@@ -369,7 +375,8 @@ final class HttpRpc implements Rpc {
             @Override
             protected void initChannel(Channel ch) {
                 if (ssl != null) {
-                    ch.pipeline().addLast(tls());
+                    c.tls = tls();
+                    ch.pipeline().addLast(c.tls);
                 }
                 ch.pipeline().addLast(new HttpClientCodec(), new HttpObjectAggregator(limit + 1), c);
             }
@@ -445,7 +452,26 @@ final class HttpRpc implements Rpc {
     private final class Conn extends SimpleChannelInboundHandler<FullHttpResponse> {
         private Channel ch;
         private volatile CompletableFuture<FullHttpResponse> pending;
+        private volatile Throwable refusal; // its server check's identity refusal (PeerCheck), before it closed
+        private volatile SslHandler tls; // its TLS, on the network
         private ScheduledFuture<?> idleClose;
+
+        /**
+         * The identity refusal this connection met, or null: its socket's server check, or its server certificate's
+         * check — read from the failure, or from the handshake, which failed before the connection closed (the call
+         * may fail first with the close itself).
+         */
+        Throwable identityRefusal(Throwable failure) {
+            if (refusal != null) {
+                return refusal;
+            }
+            Throwable r = Tls.Refused.find(failure);
+            SslHandler h = tls;
+            if (r == null && h != null && h.handshakeFuture().isDone()) {
+                r = Tls.Refused.find(h.handshakeFuture().cause());
+            }
+            return r;
+        }
 
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, FullHttpResponse msg) {

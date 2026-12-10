@@ -16,6 +16,9 @@ module io.github.nnicora.cipheron {
     opens cipheron.v1 to com.google.protobuf;
 
     requires jdk.net;
+    // This process's uid (com.sun.security.auth.module.UnixSystem): the files a client trusts are owned by root or by
+    // it, compared as a number — a uid with no passwd entry has no user name.
+    requires jdk.security.auth;
 
     requires com.google.common; // the generated stub's futures
     requires com.google.gson;

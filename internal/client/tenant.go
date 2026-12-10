@@ -119,15 +119,16 @@ func (c *Client) CreateTenantKey(ctx context.Context, profile, tenant string) (_
 }
 
 func (c *Client) createTenantKeyOnce(ctx context.Context, profile, tenant string, k *Keys) (*TenantKey, error) {
-	nonce := newNonce()
 	reqDigest := transport.ProvisionDigest(tenant)
-	auth, err := c.auth(profile, transport.OpProvision, nonce, reqDigest)
+	req := &cipheronv1.CreateTenantKeyRequest{Profile: profile, Tenant: tenant}
+	a := c.signer(profile, transport.OpProvision, reqDigest, func(n []byte, au *cipheronv1.RequestAuth) {
+		req.RequestNonce, req.Auth = n, au
+	})
+	resp, err := c.pick().CreateTenantKey(ctx, a, req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.pick().CreateTenantKey(ctx, &cipheronv1.CreateTenantKeyRequest{
-		Profile: profile, Tenant: tenant, RequestNonce: nonce, Auth: auth,
-	})
+	nonce, auth, err := a.sentAuth()
 	if err != nil {
 		return nil, err
 	}
@@ -176,15 +177,16 @@ func (c *Client) RewrapTenantKey(ctx context.Context, profile, tenant string, bl
 
 func (c *Client) rewrapTenantKeyOnce(ctx context.Context, profile, tenant string, blob []byte, old *transport.TenantKeyHeader,
 	k *Keys) (*TenantKey, error) {
-	nonce := newNonce()
 	reqDigest := transport.RewrapTenantKeyDigest(tenant, blob)
-	auth, err := c.auth(profile, transport.OpRewrapTenantKey, nonce, reqDigest)
+	req := &cipheronv1.RewrapTenantKeyRequest{Profile: profile, Tenant: tenant, TenantKey: blob}
+	a := c.signer(profile, transport.OpRewrapTenantKey, reqDigest, func(n []byte, au *cipheronv1.RequestAuth) {
+		req.RequestNonce, req.Auth = n, au
+	})
+	resp, err := c.pick().RewrapTenantKey(ctx, a, req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.pick().RewrapTenantKey(ctx, &cipheronv1.RewrapTenantKeyRequest{
-		Profile: profile, Tenant: tenant, TenantKey: blob, RequestNonce: nonce, Auth: auth,
-	})
+	nonce, auth, err := a.sentAuth()
 	if err != nil {
 		return nil, err
 	}

@@ -81,14 +81,60 @@ func VerifyReceivedSigningKeys(p *format.Policy, pub ed25519.PublicKey, signatur
 }
 
 // OpenRequestPayload opens a request payload sealed to sk under its seal info (RequestSealInfo) of profile, op, tenant
-// and requestKey, under any transcript version p reads. A payload that does not open is ErrOpen.
+// and requestKey, under any transcript version p reads. A payload that does not open is ErrOpen. It reads sk for the
+// whole decryption: a server that holds its private key readable only in a window sets up NewRequestRecipients inside
+// it and opens the payload after (RequestRecipients).
 func OpenRequestPayload(p *format.Policy, sk hpke.PrivateKey, profile string, op Operation, tenant string,
 	requestKey ed25519.PublicKey, enc, sealed []byte,
 ) ([]byte, error) {
+	r, err := NewRequestRecipients(p, sk, profile, op, tenant, requestKey, enc)
+	if err != nil {
+		return nil, err
+	}
+	return r.Open(sealed)
+}
+
+// RequestRecipients are the HPKE recipient contexts of one request payload: one per transcript version a policy reads,
+// the written one first, each set up from the profile's HPKE private key and the payload's encapsulated key under the
+// payload's seal info (RequestSealInfo) of profile, op, tenant and requestKey (NewRequestRecipients). They hold the
+// request's derived keys, not the private key: a server sets them up inside the window in which it may read the
+// private key, and opens the payload — however large — after that window closed (Open), so the private key is
+// readable for the key schedule only, not for the payload's decryption (deep revision 2026-12-10, KC-1).
+//
+// OpenRequestPayload is the two steps in one, for a caller with no such window.
+type RequestRecipients struct {
+	recipients []*hpke.Recipient
+}
+
+// NewRequestRecipients sets up the recipients of a request payload sealed to sk with the encapsulated key enc under
+// its seal info of profile, op, tenant and requestKey, one per transcript version p reads. An enc that no version
+// accepts is ErrOpen. sk is not kept.
+func NewRequestRecipients(p *format.Policy, sk hpke.PrivateKey, profile string, op Operation, tenant string,
+	requestKey ed25519.PublicKey, enc []byte,
+) (*RequestRecipients, error) {
+	if sk == nil || sk.KEM().ID() != KEMID || len(enc) != EncLen {
+		return nil, ErrOpen
+	}
 	requester := RequesterKeyHash(requestKey)
+	r := &RequestRecipients{}
 	for s := range format.Each(p, transcripts) {
-		if plaintext, err := Open(sk, s.Codec().requestSealInfo(s.Version(), profile, op, tenant, requester), enc,
-			sealed); err == nil {
+		recipient, err := hpke.NewRecipient(enc, sk, KDF(), AEAD(), s.Codec().requestSealInfo(s.Version(), profile, op,
+			tenant, requester))
+		if err == nil {
+			r.recipients = append(r.recipients, recipient)
+		}
+	}
+	if len(r.recipients) == 0 {
+		return nil, ErrOpen
+	}
+	return r, nil
+}
+
+// Open opens the request payload sealed: the first recipient (transcript version) under which it opens. A payload
+// that opens under none is ErrOpen. A payload is opened once: a request carries one.
+func (r *RequestRecipients) Open(sealed []byte) ([]byte, error) {
+	for _, recipient := range r.recipients {
+		if plaintext, err := recipient.Open(nil, sealed); err == nil {
 			return plaintext, nil
 		}
 	}

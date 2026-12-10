@@ -430,16 +430,16 @@ func keepRevoked(keys []transport.SigningKey, from ...[]transport.SigningKey) []
 // rpc is the calls, over one transport.
 type rpc interface {
 	PublicKey(ctx context.Context, in *cipheronv1.PublicKeyRequest) (*cipheronv1.PublicKeyResponse, error)
-	Encrypt(ctx context.Context, in *cipheronv1.EncryptRequest) (*cipheronv1.EncryptResponse, error)
-	Decrypt(ctx context.Context, in *cipheronv1.DecryptRequest) (*cipheronv1.DecryptResponse, error)
-	Sign(ctx context.Context, in *cipheronv1.SignRequest) (*cipheronv1.SignResponse, error)
-	ReEncrypt(ctx context.Context, in *cipheronv1.ReEncryptRequest) (*cipheronv1.ReEncryptResponse, error)
-	CreateTenantKey(ctx context.Context, in *cipheronv1.CreateTenantKeyRequest) (*cipheronv1.CreateTenantKeyResponse, error)
-	RewrapTenantKey(ctx context.Context, in *cipheronv1.RewrapTenantKeyRequest) (*cipheronv1.RewrapTenantKeyResponse, error)
-	EncryptBatch(ctx context.Context, in *cipheronv1.EncryptBatchRequest) (*cipheronv1.EncryptBatchResponse, error)
-	DecryptBatch(ctx context.Context, in *cipheronv1.DecryptBatchRequest) (*cipheronv1.DecryptBatchResponse, error)
-	ReEncryptBatch(ctx context.Context, in *cipheronv1.ReEncryptBatchRequest) (*cipheronv1.ReEncryptBatchResponse, error)
-	RewrapTenantKeyBatch(ctx context.Context, in *cipheronv1.RewrapTenantKeyBatchRequest) (*cipheronv1.RewrapTenantKeyBatchResponse, error)
+	Encrypt(ctx context.Context, a *sendAuth, in *cipheronv1.EncryptRequest) (*cipheronv1.EncryptResponse, error)
+	Decrypt(ctx context.Context, a *sendAuth, in *cipheronv1.DecryptRequest) (*cipheronv1.DecryptResponse, error)
+	Sign(ctx context.Context, a *sendAuth, in *cipheronv1.SignRequest) (*cipheronv1.SignResponse, error)
+	ReEncrypt(ctx context.Context, a *sendAuth, in *cipheronv1.ReEncryptRequest) (*cipheronv1.ReEncryptResponse, error)
+	CreateTenantKey(ctx context.Context, a *sendAuth, in *cipheronv1.CreateTenantKeyRequest) (*cipheronv1.CreateTenantKeyResponse, error)
+	RewrapTenantKey(ctx context.Context, a *sendAuth, in *cipheronv1.RewrapTenantKeyRequest) (*cipheronv1.RewrapTenantKeyResponse, error)
+	EncryptBatch(ctx context.Context, a *sendAuth, in *cipheronv1.EncryptBatchRequest) (*cipheronv1.EncryptBatchResponse, error)
+	DecryptBatch(ctx context.Context, a *sendAuth, in *cipheronv1.DecryptBatchRequest) (*cipheronv1.DecryptBatchResponse, error)
+	ReEncryptBatch(ctx context.Context, a *sendAuth, in *cipheronv1.ReEncryptBatchRequest) (*cipheronv1.ReEncryptBatchResponse, error)
+	RewrapTenantKeyBatch(ctx context.Context, a *sendAuth, in *cipheronv1.RewrapTenantKeyBatchRequest) (*cipheronv1.RewrapTenantKeyBatchResponse, error)
 	Close() error
 }
 
@@ -447,7 +447,9 @@ type rpc interface {
 type Client struct {
 	rpcs []rpc // the pool: calls go round-robin
 	next atomic.Uint64
-	id   *identityState
+	// policy is the last connection attempt of the pool refused for the TLS policy (tlspolicy.go), named by a call
+	// that ends UNAVAILABLE or DEADLINE_EXCEEDED (finish); nil: a socket or HTTP client.
+	policy *lastPolicyRefusal
 
 	requestKey ed25519.PrivateKey // nil: requests carry no auth
 	// requestPub is requestKey's public half (nil without one), kept apart so Close's wipe of the private key never
@@ -491,8 +493,8 @@ type Client struct {
 	keyMu  sync.RWMutex
 }
 
-func newClient(rpcs []rpc, id *identityState, p *plan) *Client {
-	c := &Client{rpcs: rpcs, id: id, requestKey: p.requestKey, requirePins: p.requirePins,
+func newClient(rpcs []rpc, p *plan) *Client {
+	c := &Client{rpcs: rpcs, requestKey: p.requestKey, requirePins: p.requirePins,
 		tenantPins: p.tenantPins, maxMessage: p.maxMessage, keysMaxAge: p.keysMaxAge, now: time.Now,
 		observer: p.observer, retry: p.retry, done: make(chan struct{})}
 	c.pins.Store(&pinSet{fingerprints: p.pins, context: p.contextPins, writers: p.writerPins})
@@ -655,9 +657,8 @@ func (c *Client) open() error {
 	return nil
 }
 
-// finish turns an error of a call whose context ended, or whose connection never came up, into
-// ErrServerIdentity when the last connection attempt was refused for the server's identity: a caller learns
-// that it reached an impostor, not that cipheron was slow.
+// finish says ErrClosed for a call Close cut short. (A call that never reached a server because its connection's
+// every address refused the server's identity is ErrServerIdentity already: the connection's outcome, identity.go.)
 //
 // It also tells the observer (WithObserver) of an error of a kind it watches (observe): profile is the call's.
 func (c *Client) finish(ctx context.Context, profile string, err error) error {
@@ -679,16 +680,29 @@ func (c *Client) finishErr(ctx context.Context, err error) error {
 			return fmt.Errorf("%w: %w", ErrClosed, err)
 		}
 	}
-	last := c.id.last()
-	if last == nil {
+	return c.namePolicy(err)
+}
+
+// namePolicy names, in an UNAVAILABLE or DEADLINE_EXCEEDED that carries no cipheron ErrorInfo (or the context's
+// deadline), the Client's last connection attempt refused for the TLS policy (deep revision 2026-12-10, CL-11, as the
+// Java client's GrpcRpc does): the error's class unchanged (policyNamedError), its text saying why no connection came up.
+func (c *Client) namePolicy(err error) error {
+	refusal := c.policy.last()
+	if refusal == nil {
 		return err
 	}
-	switch status.Code(err) {
-	case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
-		return identityFailure(last)
+	var r *refusedError
+	if errors.As(err, &r) {
+		return err // cipheron refused this client's certificate: its own answer
 	}
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return identityFailure(last)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &policyNamedError{err: err, refusal: refusal}
+	}
+	if ref, _, ok := refusalOf(err); ok && !ref.HasErrorInfo {
+		switch status.Code(err) {
+		case codes.DeadlineExceeded, codes.Unavailable:
+			return &policyNamedError{err: err, refusal: refusal}
+		}
 	}
 	return err
 }
@@ -1550,19 +1564,22 @@ func (c *Client) encryptOnce(ctx context.Context, s scope, plaintext []byte, co 
 	if err != nil {
 		return nil, err
 	}
-	nonce := newNonce()
 	reqDigest := transport.EncryptDigestAAD(enc, sealed, s.tenant, s.blob, co.aad)
-	auth, err := c.auth(s.profile, transport.OpEncrypt, nonce, reqDigest)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.pick().Encrypt(ctx, &cipheronv1.EncryptRequest{Profile: s.profile, Enc: enc, SealedPlaintext: sealed,
-		RequestNonce: nonce, Auth: auth, Tenant: s.tenant, TenantKey: s.blob, AssociatedData: co.aad})
+	req := &cipheronv1.EncryptRequest{Profile: s.profile, Enc: enc, SealedPlaintext: sealed, Tenant: s.tenant,
+		TenantKey: s.blob, AssociatedData: co.aad}
+	a := c.signer(s.profile, transport.OpEncrypt, reqDigest, func(n []byte, au *cipheronv1.RequestAuth) {
+		req.RequestNonce, req.Auth = n, au
+	})
+	resp, err := c.pick().Encrypt(ctx, a, req)
 	if err != nil {
 		if status.Code(err) == codes.InvalidArgument {
 			// The client sealed the request itself: cipheron could not open it, so its key may not be the cached one.
 			return nil, c.suspect(ctx, s.profile, err)
 		}
+		return nil, err
+	}
+	nonce, auth, err := a.sentAuth()
+	if err != nil {
 		return nil, err
 	}
 	ct := resp.GetCiphertext()
@@ -1589,15 +1606,17 @@ func (c *Client) decryptOnce(ctx context.Context, s scope, ciphertext []byte, co
 		return nil, err
 	}
 	recipient := sk.PublicKey().Bytes()
-	nonce := newNonce()
 	reqDigest := transport.DecryptDigestAAD(recipient, ciphertext, s.tenant, s.blob, co.aad)
-	auth, err := c.auth(s.profile, transport.OpDecrypt, nonce, reqDigest)
+	req := &cipheronv1.DecryptRequest{Profile: s.profile, RecipientPublicKey: recipient, Ciphertext: ciphertext,
+		Tenant: s.tenant, TenantKey: s.blob, AssociatedData: co.aad}
+	a := c.signer(s.profile, transport.OpDecrypt, reqDigest, func(n []byte, au *cipheronv1.RequestAuth) {
+		req.RequestNonce, req.Auth = n, au
+	})
+	resp, err := c.pick().Decrypt(ctx, a, req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.pick().Decrypt(ctx, &cipheronv1.DecryptRequest{Profile: s.profile, RecipientPublicKey: recipient,
-		Ciphertext: ciphertext, RequestNonce: nonce, Auth: auth, Tenant: s.tenant, TenantKey: s.blob,
-		AssociatedData: co.aad})
+	nonce, auth, err := a.sentAuth()
 	if err != nil {
 		return nil, err
 	}
@@ -1623,16 +1642,18 @@ func (c *Client) reencryptOnce(ctx context.Context, s scope, ciphertext, to []by
 		return nil, err
 	}
 	n := len(ciphertext) - kid.Overhead()
-	nonce := newNonce()
 	ext := transport.ReEncryptExt{AssociatedData: co.aad, ToAssociatedData: co.toAAD}
 	reqDigest := transport.ReEncryptDigestExt(ciphertext, s.tenant, s.blob, to, ext)
-	auth, err := c.auth(s.profile, transport.OpReEncrypt, nonce, reqDigest)
+	req := &cipheronv1.ReEncryptRequest{Profile: s.profile, Ciphertext: ciphertext, Tenant: s.tenant,
+		TenantKey: s.blob, ToTenantKey: to, AssociatedData: co.aad, ToAssociatedData: co.toAAD}
+	a := c.signer(s.profile, transport.OpReEncrypt, reqDigest, func(n []byte, au *cipheronv1.RequestAuth) {
+		req.RequestNonce, req.Auth = n, au
+	})
+	resp, err := c.pick().ReEncrypt(ctx, a, req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.pick().ReEncrypt(ctx, &cipheronv1.ReEncryptRequest{Profile: s.profile, Ciphertext: ciphertext,
-		Tenant: s.tenant, TenantKey: s.blob, ToTenantKey: to, RequestNonce: nonce, Auth: auth,
-		AssociatedData: co.aad, ToAssociatedData: co.toAAD})
+	nonce, auth, err := a.sentAuth()
 	if err != nil {
 		return nil, err
 	}
@@ -1656,18 +1677,20 @@ func (c *Client) signOnce(ctx context.Context, s scope, data []byte) (Signature,
 	if err != nil {
 		return Signature{}, err
 	}
-	nonce := newNonce()
 	reqDigest := transport.SignDigest(enc, sealed, s.tenant, s.blob)
-	auth, err := c.auth(s.profile, transport.OpSign, nonce, reqDigest)
-	if err != nil {
-		return Signature{}, err
-	}
-	resp, err := c.pick().Sign(ctx, &cipheronv1.SignRequest{Profile: s.profile, Enc: enc, SealedData: sealed,
-		RequestNonce: nonce, Auth: auth, Tenant: s.tenant, TenantKey: s.blob})
+	req := &cipheronv1.SignRequest{Profile: s.profile, Enc: enc, SealedData: sealed, Tenant: s.tenant, TenantKey: s.blob}
+	a := c.signer(s.profile, transport.OpSign, reqDigest, func(n []byte, au *cipheronv1.RequestAuth) {
+		req.RequestNonce, req.Auth = n, au
+	})
+	resp, err := c.pick().Sign(ctx, a, req)
 	if err != nil {
 		if status.Code(err) == codes.InvalidArgument {
 			return Signature{}, c.suspect(ctx, s.profile, err)
 		}
+		return Signature{}, err
+	}
+	nonce, auth, err := a.sentAuth()
+	if err != nil {
 		return Signature{}, err
 	}
 	sig, keyID := resp.GetSignature(), resp.GetKeyId()

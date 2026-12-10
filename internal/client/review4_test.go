@@ -120,7 +120,7 @@ func TestAReplayedKeyListIsRefused(t *testing.T) {
 	fp := transport.Fingerprint(profile, s.id)
 	old := s.answer(make([]byte, transport.NonceLen)) // recorded last month, for a request of its own
 	s.set(t, s2, []ed25519.PublicKey{s1, s2})
-	c := newClient([]rpc{s}, newIdentityState(), &plan{maxMessage: 1 << 20, pins: map[string]string{profile: fp}})
+	c := newClient([]rpc{s}, &plan{maxMessage: 1 << 20, pins: map[string]string{profile: fp}})
 	ctx := context.Background()
 	k, err := c.Keys(ctx, profile)
 	if err != nil {
@@ -140,7 +140,7 @@ func TestAReplayedKeyListIsRefused(t *testing.T) {
 	if cur.ContextDigest != s.digest || func() bool { a, _ := cur.Active(); return !a.PublicKey.Equal(s2) }() {
 		t.Fatal("the replayed answer rolled the cache back")
 	}
-	c2 := newClient([]rpc{s}, newIdentityState(), &plan{maxMessage: 1 << 20, pins: map[string]string{profile: fp}})
+	c2 := newClient([]rpc{s}, &plan{maxMessage: 1 << 20, pins: map[string]string{profile: fp}})
 	if _, err := c2.Keys(ctx, profile); !errors.Is(err, ErrServerIdentity) {
 		t.Fatalf("a fresh pinned client given the old answer: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestVerifyRefetchIsThrottledByAttempt(t *testing.T) {
 	s, _, _ := newKeysServer(t, profile)
 	s.id.Tenancy = transport.TenancyShared
 	s.set(t, s.keysPub(0), []ed25519.PublicKey{s.keysPub(0)})
-	c := newClient([]rpc{s}, newIdentityState(), &plan{maxMessage: 1 << 20})
+	c := newClient([]rpc{s}, &plan{maxMessage: 1 << 20})
 	ctx := context.Background()
 	if _, err := c.Keys(ctx, profile); err != nil {
 		t.Fatal(err)

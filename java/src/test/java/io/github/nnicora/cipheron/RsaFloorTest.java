@@ -20,7 +20,8 @@ import org.junit.jupiter.api.Test;
  * RSA-2048 chain passes; a server whose leaf or intermediate is RSA-1024 is refused by name, by host
  * name and by SPIFFE id, over gRPC and the JSON API, as a server whose certificate does not check is (fast); a CA file
  * holding an RSA-1024 root, or a client chain holding an RSA-1024 leaf or intermediate, is refused at load. The root
- * at the handshake, a cross-signed chain and a renewal: {@code internal/client/RsaFloorServerTest}.
+ * at the handshake, a cross-signed chain and a renewal: {@code internal/client/RsaFloorServerTest}. A leaf of the same
+ * CA for another server is refused by name too ({@link #aLeafOfTheSameCaForAnotherServerIsRefused}).
  */
 @Tag("fake")
 class RsaFloorTest {
@@ -95,6 +96,29 @@ class RsaFloorTest {
                     ServerIdentityException e = assertThrows(ServerIdentityException.class,
                             () -> c.encrypt("ledger", DATA), what);
                     assertTrue(messages(e).contains(want), what + ": " + messages(e));
+                    assertTrue(System.nanoTime() - t0 < Duration.ofSeconds(10).toNanos(), what + ": not a timeout");
+                }
+            }
+        }
+    }
+
+    /**
+     * A leaf the client's own CA issued, to another server (another host name, another SPIFFE id), is refused by host
+     * name and by SPIFFE id, over gRPC and the JSON API, on Bouncy Castle's TLS (deep revision 2026-12-10, CL-9): the
+     * CA vouching for the chain is not enough.
+     */
+    @Test
+    void aLeafOfTheSameCaForAnotherServerIsRefused() {
+        for (Transport t : Transport.values()) {
+            for (boolean spiffe : new boolean[] {true, false}) {
+                String what = "otherName " + t + " spiffe=" + spiffe;
+                try (CipheronClient c = client("otherName", t, spiffe)) {
+                    long t0 = System.nanoTime();
+                    ServerIdentityException e = assertThrows(ServerIdentityException.class,
+                            () -> c.encrypt("ledger", DATA), what);
+                    String m = messages(e);
+                    assertTrue(spiffe ? m.contains("spiffe://cipheron.test/another-server")
+                            : m.contains("localhost") || m.contains("another-server.cipheron.test"), what + ": " + m);
                     assertTrue(System.nanoTime() - t0 < Duration.ofSeconds(10).toNanos(), what + ": not a timeout");
                 }
             }

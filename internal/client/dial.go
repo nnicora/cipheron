@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -39,7 +40,8 @@ import (
 )
 
 // socketDialer returns the function every connection of a socket client is opened with: it checks the
-// listening process's uid (WithServerUID) before the connection is used, and reports the outcome to id.
+// listening process's uid (WithServerUID) before the connection is used, and reports the outcome to id (a gRPC
+// connection's, under the socket's path; nil: the HTTP client, whose calls get their connection's error).
 func socketDialer(abs string, serverUID *uint32, id *identityState) func(ctx context.Context) (net.Conn, error) {
 	return func(ctx context.Context) (net.Conn, error) {
 		var d net.Dialer
@@ -48,27 +50,29 @@ func socketDialer(abs string, serverUID *uint32, id *identityState) func(ctx con
 			return c, err
 		}
 		if err != nil {
-			id.clear() // nothing listens (yet): not an identity refusal
+			id.unreachable(abs) // nothing listens (yet): not an identity refusal
 			return nil, err
 		}
 		if err := checkServerUID(c, abs, *serverUID); err != nil {
 			_ = c.Close()
 			if errors.Is(err, errServerHungUp) {
-				id.clear() // the listener closed the connection: not an identity refusal (errServerHungUp)
+				id.unreachable(abs) // the listener closed the connection: not an identity refusal (errServerHungUp)
 				return nil, err
 			}
-			id.failed(err)
+			id.attempt(abs, err)
 			return nil, err
 		}
-		id.clear()
+		id.attempt(abs, nil)
 		return c, nil
 	}
 }
 
 // errServerHungUp is a connection the listening process closed before its credentials were read. It is not an
 // identity refusal: Darwin answers ENOTCONN for a peer that is gone (peercred), which says nothing about who
-// listens — cipheron itself closes, as it accepts it, a connection from a process no profile lists. The connection
-// is discarded unused, like one to a socket nothing listens on, and the next attempt checks the server again.
+// listens — cipheron closes, as it accepts it, a connection when it is restarting or shutting down, and one beyond its
+// caps (a process no profile lists is answered PERMISSION_DENIED on a few connections at once, and one more is closed
+// at accept). The connection is discarded unused, like one to a socket nothing listens on, and the next attempt
+// checks the server again.
 var errServerHungUp = errors.New("cipheron: the server closed the connection before its credentials were read")
 
 // checkServerUID is WithServerUID's check of one connection. Its refusals are identity errors; a server that hung
@@ -92,18 +96,21 @@ func checkServerUID(c net.Conn, abs string, want uint32) error {
 	return nil
 }
 
-// tcpDialer opens the TCP connection under a network client's TLS. A connection that cannot be opened is not
-// an identity refusal, nor cipheron's refusal of this client's certificate; the TLS handshake on one that is,
+// tcpDialer opens the TCP connection under a network client's TLS, to addr — the address gRPC dials: under
+// WithRoundRobin each resolved address — under which the attempt's outcome is reported to id (one gRPC connection's).
+// A connection that cannot be opened is not an identity refusal, nor cipheron's refusal of this client's certificate; the TLS handshake on one that is,
 // and what is read after it, decide those (watchedCreds).
 func tcpDialer(id *identityState, deny *refusals) func(ctx context.Context, addr string) (net.Conn, error) {
 	return func(ctx context.Context, addr string) (net.Conn, error) {
 		var d net.Dialer
 		c, err := d.DialContext(ctx, "tcp", addr)
 		if err != nil {
-			id.clear()
+			id.unreachable(addr) // nothing listens: no server reached
 			deny.clear()
+			return nil, err
 		}
-		return c, err
+		id.dial(c, addr) // its handshake reports under addr (watchedCreds)
+		return c, nil
 	}
 }
 
@@ -113,8 +120,10 @@ func tcpDialer(id *identityState, deny *refusals) func(ctx context.Context, addr
 // names. It keeps WithConnections connections (default DefaultConnections) and takes them in turn. A connection
 // is made lazily, by the first call that needs it, and a call waits for it until the call's context ends (gRPC's
 // wait-for-ready): a sidecar that is still unsealing, or restarting, delays a call instead of failing it. A
-// server WithServerUID or the TLS verification refuses does not: the calls waiting fail with ErrServerIdentity
-// as soon as the connection is refused, and later calls fail at once until a connection succeeds. Nor does
+// server WithServerUID or the TLS verification refuses does not: once an address a connection of the pool tried
+// refused the server's identity and no address of it reached a server it did not refuse (identity.go: one replica of
+// WithRoundRobin with a bad certificate does not refuse the connection while another serves), the calls waiting on it that never reached a server fail with
+// ErrServerIdentity, and later calls on it fail at once until an attempt is not refused. Nor does
 // cipheron refusing this client's certificate on the network (a SPIFFE ID no profile lists, ...): told so by an
 // authenticated TLS alert, the calls waiting on that connection fail with PERMISSION_DENIED, and a later call
 // asks for a fresh connection attempt at once and fails only if that one is refused too (refusal.go).
@@ -133,7 +142,6 @@ func DialGRPC(where string, opts ...Option) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	id := newIdentityState()
 	common := []grpc.DialOption{grpc.WithDefaultCallOptions(grpc.WaitForReady(true),
 		grpc.MaxCallRecvMsgSize(p.maxMessage), grpc.MaxCallSendMsgSize(p.maxMessage)),
 		// Fixed windows, cipheron's own (its listener's grpcStreamWindow and grpcConnWindow): setting them turns
@@ -144,10 +152,8 @@ func DialGRPC(where string, opts ...Option) (*Client, error) {
 		grpc.WithChainUnaryInterceptor(declareRequestBytes)}
 	target := p.address
 	if p.socket != "" {
-		dial := socketDialer(p.socket, p.serverUID, id)
 		target = unixScheme + p.socket
 		common = append(common, grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return dial(ctx) }),
 			grpc.WithConnectParams(connectParams(socketMaxBackoff, socketConnectTimeout)))
 	} else {
 		common = append(common, grpc.WithConnectParams(connectParams(networkMaxBackoff, networkConnectTimeout)),
@@ -167,14 +173,20 @@ func DialGRPC(where string, opts ...Option) (*Client, error) {
 		n = DefaultConnections
 	}
 	rpcs := make([]rpc, 0, n)
+	policy := &lastPolicyRefusal{} // the Client's: every connection of its pool reports to it
 	for range n {
-		opts := common
+		// Each connection of the pool has its own identity state and record of refusals: one connection refused
+		// ends the calls waiting on it, not those on the others (which may reach another replica).
+		id := newIdentityState()
 		var deny *refusals
-		if p.socket == "" {
-			// Each connection of the pool has its own record of refusals: one connection refused ends the
-			// calls waiting on it, not those on the others (which may reach another replica).
+		var opts []grpc.DialOption
+		if p.socket != "" {
+			dial := socketDialer(p.socket, p.serverUID, id)
+			opts = append(slices.Clip(common),
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return dial(ctx) }))
+		} else {
 			deny = newRefusals()
-			opts = append(slices.Clip(common), grpc.WithTransportCredentials(watchedCreds{credentials.NewTLS(p.tls), id, deny}),
+			opts = append(slices.Clip(common), grpc.WithTransportCredentials(watchedCreds{credentials.NewTLS(p.tls), id, deny, policy}),
 				grpc.WithContextDialer(tcpDialer(id, deny)))
 		}
 		conn, err := grpc.NewClient(target, opts...)
@@ -185,9 +197,12 @@ func DialGRPC(where string, opts ...Option) (*Client, error) {
 			zeroize.Bytes(p.requestKey) // this client's copy, which no Close will wipe
 			return nil, fmt.Errorf("cipheron: %w", err)
 		}
+		go id.watch(conn)
 		rpcs = append(rpcs, &grpcRPC{conn: conn, c: cipheronv1.NewCipherServiceClient(conn), id: id, deny: deny})
 	}
-	return newClient(rpcs, id, p), nil
+	c := newClient(rpcs, p)
+	c.policy = policy
+	return c, nil
 }
 
 // declareRequestBytes is the gRPC connections' unary interceptor: it declares the size of every call's request message
@@ -261,21 +276,24 @@ type grpcRPC struct {
 // state is the connection's gRPC state (Client.pick).
 func (g *grpcRPC) state() connectivity.State { return g.conn.GetState() }
 
-// begin registers a call with the identity state and the connection's refusals: the context the call runs with
-// (ended by either's refusal), its call options, and done. When the connection's last attempt was refused for
-// this client's certificate, the call asks gRPC for a fresh attempt now rather than after its backoff (hurry):
-// it waits for that attempt's outcome, not for a backoff that grew while the client was refused.
-func (g *grpcRPC) begin(ctx context.Context) (context.Context, []grpc.CallOption, func()) {
+// begin registers a call with the connection's identity state and refusals: the context the call runs with
+// (ended by either's refusal), the call's registration, its call options, and done. When the connection's last
+// attempt was refused for this client's certificate, the call asks gRPC for a fresh attempt now rather than after
+// its backoff (hurry): it waits for that attempt's outcome, not for a backoff that grew while the client was
+// refused. Every call marshals its request with callCodec, which tells the identity state the call reached a server
+// and, for a request signed when it is sent (a: sendAuth, nil for PublicKey), signs it.
+func (g *grpcRPC) begin(ctx context.Context, a *sendAuth) (context.Context, *identityCall, []grpc.CallOption, func()) {
 	ctx, _ = withRequestID(ctx) // the call's x-request-id (requestid.go); outcome reads it back for the error
-	cctx, opts, done := g.id.begin(ctx)
+	cctx, call, opts, done := g.id.begin(ctx)
+	opts = append(opts, grpcCallOptions(a, call)...)
 	if g.deny == nil {
-		return cctx, opts, done
+		return cctx, call, opts, done
 	}
 	dctx, refused, since, ddone := g.deny.beginAt(cctx)
 	if refused {
 		go hurry(dctx, g.conn, g.deny, since)
 	}
-	return dctx, opts, func() { ddone(); done() }
+	return dctx, call, opts, func() { ddone(); done() }
 }
 
 // hurryInterval is how often a call waiting after a refusal cuts gRPC's connection backoff short.
@@ -312,80 +330,80 @@ func hurry(ctx context.Context, conn backoffConn, deny *refusals, since uint64) 
 }
 
 func (g *grpcRPC) PublicKey(ctx context.Context, r *cipheronv1.PublicKeyRequest) (*cipheronv1.PublicKeyResponse, error) {
-	cctx, opts, done := g.begin(ctx)
+	cctx, call, opts, done := g.begin(ctx, nil)
 	defer done()
 	resp, err := g.c.PublicKey(cctx, r, opts...)
-	return resp, outcome(cctx, err)
+	return resp, outcome(cctx, nil, call, err)
 }
 
-func (g *grpcRPC) Encrypt(ctx context.Context, r *cipheronv1.EncryptRequest) (*cipheronv1.EncryptResponse, error) {
-	cctx, opts, done := g.begin(ctx)
+func (g *grpcRPC) Encrypt(ctx context.Context, a *sendAuth, r *cipheronv1.EncryptRequest) (*cipheronv1.EncryptResponse, error) {
+	cctx, call, opts, done := g.begin(ctx, a)
 	defer done()
 	resp, err := g.c.Encrypt(cctx, r, opts...)
-	return resp, outcome(cctx, err)
+	return resp, outcome(cctx, a, call, err)
 }
 
-func (g *grpcRPC) Decrypt(ctx context.Context, r *cipheronv1.DecryptRequest) (*cipheronv1.DecryptResponse, error) {
-	cctx, opts, done := g.begin(ctx)
+func (g *grpcRPC) Decrypt(ctx context.Context, a *sendAuth, r *cipheronv1.DecryptRequest) (*cipheronv1.DecryptResponse, error) {
+	cctx, call, opts, done := g.begin(ctx, a)
 	defer done()
 	resp, err := g.c.Decrypt(cctx, r, opts...)
-	return resp, outcome(cctx, err)
+	return resp, outcome(cctx, a, call, err)
 }
 
-func (g *grpcRPC) Sign(ctx context.Context, r *cipheronv1.SignRequest) (*cipheronv1.SignResponse, error) {
-	cctx, opts, done := g.begin(ctx)
+func (g *grpcRPC) Sign(ctx context.Context, a *sendAuth, r *cipheronv1.SignRequest) (*cipheronv1.SignResponse, error) {
+	cctx, call, opts, done := g.begin(ctx, a)
 	defer done()
 	resp, err := g.c.Sign(cctx, r, opts...)
-	return resp, outcome(cctx, err)
+	return resp, outcome(cctx, a, call, err)
 }
 
-func (g *grpcRPC) CreateTenantKey(ctx context.Context, r *cipheronv1.CreateTenantKeyRequest) (*cipheronv1.CreateTenantKeyResponse, error) {
-	cctx, opts, done := g.begin(ctx)
+func (g *grpcRPC) CreateTenantKey(ctx context.Context, a *sendAuth, r *cipheronv1.CreateTenantKeyRequest) (*cipheronv1.CreateTenantKeyResponse, error) {
+	cctx, call, opts, done := g.begin(ctx, a)
 	defer done()
 	resp, err := g.c.CreateTenantKey(cctx, r, opts...)
-	return resp, outcome(cctx, err)
+	return resp, outcome(cctx, a, call, err)
 }
 
-func (g *grpcRPC) ReEncrypt(ctx context.Context, r *cipheronv1.ReEncryptRequest) (*cipheronv1.ReEncryptResponse, error) {
-	cctx, opts, done := g.begin(ctx)
+func (g *grpcRPC) ReEncrypt(ctx context.Context, a *sendAuth, r *cipheronv1.ReEncryptRequest) (*cipheronv1.ReEncryptResponse, error) {
+	cctx, call, opts, done := g.begin(ctx, a)
 	defer done()
 	resp, err := g.c.ReEncrypt(cctx, r, opts...)
-	return resp, outcome(cctx, err)
+	return resp, outcome(cctx, a, call, err)
 }
 
-func (g *grpcRPC) RewrapTenantKey(ctx context.Context, r *cipheronv1.RewrapTenantKeyRequest) (*cipheronv1.RewrapTenantKeyResponse, error) {
-	cctx, opts, done := g.begin(ctx)
+func (g *grpcRPC) RewrapTenantKey(ctx context.Context, a *sendAuth, r *cipheronv1.RewrapTenantKeyRequest) (*cipheronv1.RewrapTenantKeyResponse, error) {
+	cctx, call, opts, done := g.begin(ctx, a)
 	defer done()
 	resp, err := g.c.RewrapTenantKey(cctx, r, opts...)
-	return resp, outcome(cctx, err)
+	return resp, outcome(cctx, a, call, err)
 }
 
-func (g *grpcRPC) EncryptBatch(ctx context.Context, r *cipheronv1.EncryptBatchRequest) (*cipheronv1.EncryptBatchResponse, error) {
-	cctx, opts, done := g.begin(ctx)
+func (g *grpcRPC) EncryptBatch(ctx context.Context, a *sendAuth, r *cipheronv1.EncryptBatchRequest) (*cipheronv1.EncryptBatchResponse, error) {
+	cctx, call, opts, done := g.begin(ctx, a)
 	defer done()
 	resp, err := g.c.EncryptBatch(cctx, r, opts...)
-	return resp, outcome(cctx, err)
+	return resp, outcome(cctx, a, call, err)
 }
 
-func (g *grpcRPC) DecryptBatch(ctx context.Context, r *cipheronv1.DecryptBatchRequest) (*cipheronv1.DecryptBatchResponse, error) {
-	cctx, opts, done := g.begin(ctx)
+func (g *grpcRPC) DecryptBatch(ctx context.Context, a *sendAuth, r *cipheronv1.DecryptBatchRequest) (*cipheronv1.DecryptBatchResponse, error) {
+	cctx, call, opts, done := g.begin(ctx, a)
 	defer done()
 	resp, err := g.c.DecryptBatch(cctx, r, opts...)
-	return resp, outcome(cctx, err)
+	return resp, outcome(cctx, a, call, err)
 }
 
-func (g *grpcRPC) ReEncryptBatch(ctx context.Context, r *cipheronv1.ReEncryptBatchRequest) (*cipheronv1.ReEncryptBatchResponse, error) {
-	cctx, opts, done := g.begin(ctx)
+func (g *grpcRPC) ReEncryptBatch(ctx context.Context, a *sendAuth, r *cipheronv1.ReEncryptBatchRequest) (*cipheronv1.ReEncryptBatchResponse, error) {
+	cctx, call, opts, done := g.begin(ctx, a)
 	defer done()
 	resp, err := g.c.ReEncryptBatch(cctx, r, opts...)
-	return resp, outcome(cctx, err)
+	return resp, outcome(cctx, a, call, err)
 }
 
-func (g *grpcRPC) RewrapTenantKeyBatch(ctx context.Context, r *cipheronv1.RewrapTenantKeyBatchRequest) (*cipheronv1.RewrapTenantKeyBatchResponse, error) {
-	cctx, opts, done := g.begin(ctx)
+func (g *grpcRPC) RewrapTenantKeyBatch(ctx context.Context, a *sendAuth, r *cipheronv1.RewrapTenantKeyBatchRequest) (*cipheronv1.RewrapTenantKeyBatchResponse, error) {
+	cctx, call, opts, done := g.begin(ctx, a)
 	defer done()
 	resp, err := g.c.RewrapTenantKeyBatch(cctx, r, opts...)
-	return resp, outcome(cctx, err)
+	return resp, outcome(cctx, a, call, err)
 }
 
 func (g *grpcRPC) Close() error { return g.conn.Close() }
@@ -450,7 +468,6 @@ func DialHTTP(where string, opts ...Option) (*Client, error) {
 		return nil, errors.New("cipheron: WithRoundRobin is gRPC's (DialGRPC): the HTTP client keeps one transport, " +
 			"which does not spread its connections over resolved addresses")
 	}
-	id := newIdentityState()
 	// A JSON body carries bytes in base64: 4 characters for every 3 bytes, and some framing.
 	limit := int64(p.maxMessage)/3*4 + 64<<10
 	n := p.connections
@@ -459,10 +476,10 @@ func DialHTTP(where string, opts ...Option) (*Client, error) {
 	}
 	tr := httpTransport(n)
 	if p.socket != "" {
-		dial := socketDialer(p.socket, p.serverUID, id)
+		dial := socketDialer(p.socket, p.serverUID, nil)
 		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) { return dial(ctx) }
 		// The host is not dialled (DialContext ignores it); it only has to be a valid one.
-		return newClient([]rpc{newHTTPRPC(tr, "http://cipheron", limit)}, id, p), nil
+		return newClient([]rpc{newHTTPRPC(tr, "http://cipheron", limit)}, p), nil
 	}
 	tc := p.tls.Clone()
 	tc.NextProtos = []string{"http/1.1"}
@@ -473,7 +490,7 @@ func DialHTTP(where string, opts ...Option) (*Client, error) {
 	tr.DialContext = func(context.Context, string, string) (net.Conn, error) {
 		return nil, errors.New("cipheron: a network client speaks TLS only")
 	}
-	return newClient([]rpc{newHTTPRPC(tr, "https://"+p.address, limit)}, id, p), nil
+	return newClient([]rpc{newHTTPRPC(tr, "https://"+p.address, limit)}, p), nil
 }
 
 // tlsDialer opens a TLS connection with cfg as net/http would with it as TLSClientConfig — the server name is
@@ -514,57 +531,57 @@ type httpRPC struct {
 
 func (h *httpRPC) PublicKey(ctx context.Context, r *cipheronv1.PublicKeyRequest) (*cipheronv1.PublicKeyResponse, error) {
 	out := &cipheronv1.PublicKeyResponse{}
-	return out, h.call(ctx, r.GetProfile(), "public-key", r, out)
+	return out, h.call(ctx, nil, r.GetProfile(), "public-key", r, out)
 }
 
-func (h *httpRPC) Encrypt(ctx context.Context, r *cipheronv1.EncryptRequest) (*cipheronv1.EncryptResponse, error) {
+func (h *httpRPC) Encrypt(ctx context.Context, a *sendAuth, r *cipheronv1.EncryptRequest) (*cipheronv1.EncryptResponse, error) {
 	out := &cipheronv1.EncryptResponse{}
-	return out, h.call(ctx, r.GetProfile(), "encrypt", r, out)
+	return out, h.call(ctx, a, r.GetProfile(), "encrypt", r, out)
 }
 
-func (h *httpRPC) Decrypt(ctx context.Context, r *cipheronv1.DecryptRequest) (*cipheronv1.DecryptResponse, error) {
+func (h *httpRPC) Decrypt(ctx context.Context, a *sendAuth, r *cipheronv1.DecryptRequest) (*cipheronv1.DecryptResponse, error) {
 	out := &cipheronv1.DecryptResponse{}
-	return out, h.call(ctx, r.GetProfile(), "decrypt", r, out)
+	return out, h.call(ctx, a, r.GetProfile(), "decrypt", r, out)
 }
 
-func (h *httpRPC) Sign(ctx context.Context, r *cipheronv1.SignRequest) (*cipheronv1.SignResponse, error) {
+func (h *httpRPC) Sign(ctx context.Context, a *sendAuth, r *cipheronv1.SignRequest) (*cipheronv1.SignResponse, error) {
 	out := &cipheronv1.SignResponse{}
-	return out, h.call(ctx, r.GetProfile(), "sign", r, out)
+	return out, h.call(ctx, a, r.GetProfile(), "sign", r, out)
 }
 
-func (h *httpRPC) CreateTenantKey(ctx context.Context, r *cipheronv1.CreateTenantKeyRequest) (*cipheronv1.CreateTenantKeyResponse, error) {
+func (h *httpRPC) CreateTenantKey(ctx context.Context, a *sendAuth, r *cipheronv1.CreateTenantKeyRequest) (*cipheronv1.CreateTenantKeyResponse, error) {
 	out := &cipheronv1.CreateTenantKeyResponse{}
-	return out, h.call(ctx, r.GetProfile(), "tenant-key", r, out)
+	return out, h.call(ctx, a, r.GetProfile(), "tenant-key", r, out)
 }
 
-func (h *httpRPC) ReEncrypt(ctx context.Context, r *cipheronv1.ReEncryptRequest) (*cipheronv1.ReEncryptResponse, error) {
+func (h *httpRPC) ReEncrypt(ctx context.Context, a *sendAuth, r *cipheronv1.ReEncryptRequest) (*cipheronv1.ReEncryptResponse, error) {
 	out := &cipheronv1.ReEncryptResponse{}
-	return out, h.call(ctx, r.GetProfile(), "reencrypt", r, out)
+	return out, h.call(ctx, a, r.GetProfile(), "reencrypt", r, out)
 }
 
-func (h *httpRPC) RewrapTenantKey(ctx context.Context, r *cipheronv1.RewrapTenantKeyRequest) (*cipheronv1.RewrapTenantKeyResponse, error) {
+func (h *httpRPC) RewrapTenantKey(ctx context.Context, a *sendAuth, r *cipheronv1.RewrapTenantKeyRequest) (*cipheronv1.RewrapTenantKeyResponse, error) {
 	out := &cipheronv1.RewrapTenantKeyResponse{}
-	return out, h.call(ctx, r.GetProfile(), "rewrap-tenant-key", r, out)
+	return out, h.call(ctx, a, r.GetProfile(), "rewrap-tenant-key", r, out)
 }
 
-func (h *httpRPC) EncryptBatch(ctx context.Context, r *cipheronv1.EncryptBatchRequest) (*cipheronv1.EncryptBatchResponse, error) {
+func (h *httpRPC) EncryptBatch(ctx context.Context, a *sendAuth, r *cipheronv1.EncryptBatchRequest) (*cipheronv1.EncryptBatchResponse, error) {
 	out := &cipheronv1.EncryptBatchResponse{}
-	return out, h.call(ctx, r.GetProfile(), "encrypt-batch", r, out)
+	return out, h.call(ctx, a, r.GetProfile(), "encrypt-batch", r, out)
 }
 
-func (h *httpRPC) DecryptBatch(ctx context.Context, r *cipheronv1.DecryptBatchRequest) (*cipheronv1.DecryptBatchResponse, error) {
+func (h *httpRPC) DecryptBatch(ctx context.Context, a *sendAuth, r *cipheronv1.DecryptBatchRequest) (*cipheronv1.DecryptBatchResponse, error) {
 	out := &cipheronv1.DecryptBatchResponse{}
-	return out, h.call(ctx, r.GetProfile(), "decrypt-batch", r, out)
+	return out, h.call(ctx, a, r.GetProfile(), "decrypt-batch", r, out)
 }
 
-func (h *httpRPC) ReEncryptBatch(ctx context.Context, r *cipheronv1.ReEncryptBatchRequest) (*cipheronv1.ReEncryptBatchResponse, error) {
+func (h *httpRPC) ReEncryptBatch(ctx context.Context, a *sendAuth, r *cipheronv1.ReEncryptBatchRequest) (*cipheronv1.ReEncryptBatchResponse, error) {
 	out := &cipheronv1.ReEncryptBatchResponse{}
-	return out, h.call(ctx, r.GetProfile(), "reencrypt-batch", r, out)
+	return out, h.call(ctx, a, r.GetProfile(), "reencrypt-batch", r, out)
 }
 
-func (h *httpRPC) RewrapTenantKeyBatch(ctx context.Context, r *cipheronv1.RewrapTenantKeyBatchRequest) (*cipheronv1.RewrapTenantKeyBatchResponse, error) {
+func (h *httpRPC) RewrapTenantKeyBatch(ctx context.Context, a *sendAuth, r *cipheronv1.RewrapTenantKeyBatchRequest) (*cipheronv1.RewrapTenantKeyBatchResponse, error) {
 	out := &cipheronv1.RewrapTenantKeyBatchResponse{}
-	return out, h.call(ctx, r.GetProfile(), "rewrap-tenant-key-batch", r, out)
+	return out, h.call(ctx, a, r.GetProfile(), "rewrap-tenant-key-batch", r, out)
 }
 
 // Close ends the transport's use: no request is sent afterwards (call), and the idle connections are closed. A
@@ -576,26 +593,36 @@ func (h *httpRPC) Close() error {
 }
 
 // call POSTs req as JSON to the operation's path and decodes the answer into resp. An error answer becomes
-// the gRPC status the gateway wrote, so both transports fail alike.
-func (h *httpRPC) call(ctx context.Context, profile, op string, req, resp proto.Message) error {
+// the gRPC status the gateway wrote, so both transports fail alike. A request signed when it is sent (a: sendAuth,
+// nil for PublicKey) is signed by its body, at its first read: once the transport has a connection for it.
+func (h *httpRPC) call(ctx context.Context, a *sendAuth, profile, op string, req, resp proto.Message) error {
 	ctx, id := withRequestID(ctx)
-	return withID(h.callOnce(ctx, id, profile, op, req, resp), id)
+	err := h.callOnce(ctx, a, id, profile, op, req, resp)
+	if f := a.failure(); err != nil && f != nil {
+		err = f
+	}
+	return withID(err, id)
 }
 
 // callOnce is call with the request id id sent as the X-Request-Id header.
-func (h *httpRPC) callOnce(ctx context.Context, id, profile, op string, req, resp proto.Message) error {
+func (h *httpRPC) callOnce(ctx context.Context, a *sendAuth, id, profile, op string, req, resp proto.Message) error {
 	if h.closed.Load() {
 		return ErrClosed
 	}
-	body, err := protojson.Marshal(req)
+	body, err := protojson.Marshal(req) // with a sendAuth: its placeholders, the longest the signed request is
 	if err != nil {
 		return err
 	}
 	u := h.base + "/v1/cipher/" + url.PathEscape(profile) + "/" + op
-	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	var rd io.Reader = bytes.NewReader(body)
+	if a != nil {
+		rd = &signedBody{a: a, req: req, n: len(body)}
+	}
+	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, u, rd)
 	if err != nil {
 		return err
 	}
+	hr.ContentLength = int64(len(body))
 	hr.Header.Set("Content-Type", "application/json")
 	hr.Header.Set(transport.HTTPRequestIDHeader, id)
 	res, err := h.client.Do(hr)

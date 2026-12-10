@@ -53,8 +53,7 @@ class RsaFloorServerTest {
     }
 
     private static Tls.ServerTrust trust(String chain, String spiffeId) throws Exception {
-        return new Tls.ServerTrust(Pem.certificates(Files.readAllBytes(Path.of(fake.rsa(chain, "caFile")))), spiffeId,
-                new IdentityState());
+        return new Tls.ServerTrust(Pem.certificates(Files.readAllBytes(Path.of(fake.rsa(chain, "caFile")))), spiffeId);
     }
 
     @Test

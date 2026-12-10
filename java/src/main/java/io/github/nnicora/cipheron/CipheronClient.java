@@ -4,6 +4,7 @@ import io.github.nnicora.cipheron.internal.client.Core;
 import io.github.nnicora.cipheron.internal.client.Dial;
 import io.github.nnicora.cipheron.internal.client.Endpoint;
 import io.github.nnicora.cipheron.internal.client.Plan;
+import io.github.nnicora.cipheron.internal.client.RequestKey;
 import io.github.nnicora.cipheron.internal.client.RpcFailure;
 import io.github.nnicora.cipheron.internal.crypto.Ed25519;
 import io.github.nnicora.cipheron.internal.wire.Grammar;
@@ -59,7 +60,11 @@ public final class CipheronClient implements AutoCloseable {
         return new Builder(address);
     }
 
-    /** Closes the client's connections; every later call fails with {@link ClosedException}. Idempotent. */
+    /**
+     * Closes the client's connections and wipes its copy of the request key; every later call fails with
+     * {@link ClosedException}, and so does at once a call waiting out a retry's backoff or a {@code CIPHERON_STARTING}
+     * wait. Idempotent.
+     */
     @Override
     public void close() {
         core.close();
@@ -380,7 +385,7 @@ public final class CipheronClient implements AutoCloseable {
         private Path keyFile;
         private Path caFile;
         private String spiffeId;
-        private PrivateKey requestKey;
+        private byte[] requestSeed; // the request key's seed: each client built takes its own copy (RequestKey)
         private byte[] requestPub;
         private final Map<String, String> fingerprints = new HashMap<>();
         private final Map<String, List<String>> contextPins = new HashMap<>();
@@ -404,11 +409,14 @@ public final class CipheronClient implements AutoCloseable {
 
         /**
          * The socket's server check: the process serving the socket must run as {@code uid} (cipheron's image runs
-         * as 10443). 0, 65534 and the values meaning "no uid" are refused.
+         * as 10443), compared as a number. A uid that names no one in particular is refused, as cipheron's server
+         * refuses it: root (0), the kernel's overflow uid (read from {@code /proc/sys/kernel/overflowuid} where it
+         * exists) and 65534, and the values meaning "no uid".
          */
         public Builder serverUid(long uid) {
-            if (uid < 0 || uid > 0xffffffffL || uid == 0 || uid == 65534 || uid >= 4294967294L) {
-                errors.add("serverUid(" + uid + "): a uid that names no one in particular is no check");
+            String why = uid < 0 || uid > 0xffffffffL ? "it is not a uid" : Dial.refusedServerUid(uid);
+            if (why != null) {
+                errors.add("serverUid(" + uid + "): a uid that names no one in particular is no check: " + why);
             } else if (serverUid != null && serverUid != uid) {
                 errors.add("serverUid is given twice, with different uids");
             }
@@ -465,8 +473,10 @@ public final class CipheronClient implements AutoCloseable {
                 KeyPairGenerator g = KeyPairGenerator.getInstance("Ed25519");
                 g.initialize(NamedParameterSpec.ED25519, new FixedRandom(seed));
                 requestPub = Ed25519.raw(g.generateKeyPair().getPublic());
-                Arrays.fill(seed, (byte) 0);
-                requestKey = key;
+                if (requestSeed != null) {
+                    Arrays.fill(requestSeed, (byte) 0);
+                }
+                requestSeed = seed;
             } catch (GeneralSecurityException e) {
                 errors.add("requestKey: " + e.getMessage());
             }
@@ -584,7 +594,9 @@ public final class CipheronClient implements AutoCloseable {
 
         /**
          * Told, per profile, of {@code context_digest}, {@code server_key_changed}, {@code server_identity},
-         * {@code keys_stale} and {@code retry} events. It runs on the calling thread: keep it short.
+         * {@code keys_stale} and {@code retry} events, and of {@code pins_reload_failed} (with profile "": an update of
+         * the pins directory that is not applied; with a profile: its pin file disappeared and it keeps its pins). It
+         * runs on the calling thread, or the pins directory's: keep it short.
          */
         public Builder observer(BiConsumer<String, String> o) {
             observer = o;
@@ -593,8 +605,11 @@ public final class CipheronClient implements AutoCloseable {
 
         /**
          * Reads the profiles' pins from a directory ({@code <profile>.fingerprint}, {@code <profile>.contextDigest};
-         * a Kubernetes volume through its {@code ..data} link) and re-reads it every 10 seconds: a pin rotated in the
-         * volume is adopted without a restart; a read that fails keeps the last good pins.
+         * a Kubernetes volume through its {@code ..data} link) and re-reads it every 10 seconds: a key-context pin
+         * changed in the volume, or a new profile's fingerprint, is adopted without a restart. It fails closed: a read
+         * that fails keeps the pins in force; a profile's fingerprint never changes (an update pinning another is not
+         * applied: a re-created profile needs a new client); a profile whose file disappears keeps its pins. The
+         * directory, and every directory above it, must be writable by no one but root and this process's user.
          */
         public Builder pinsDir(Path dir) {
             pinsDir = dir;
@@ -640,10 +655,12 @@ public final class CipheronClient implements AutoCloseable {
             }
             Map<String, String> inlineFingerprints = Map.copyOf(fingerprints);
             Map<String, List<String>> inlineContext = copy(contextPins);
+            io.github.nnicora.cipheron.internal.client.PinsDir.Pins firstPins = null;
             if (pinsDir != null) {
                 try {
                     io.github.nnicora.cipheron.internal.client.PinsDir.Pins d =
                             io.github.nnicora.cipheron.internal.client.PinsDir.read(pinsDir);
+                    firstPins = d;
                     d.fingerprints().forEach(this::profileFingerprint);
                     d.context().forEach((k, v) -> contextDigestPin(k, v.toArray(new String[0])));
                     if (requirePins && fingerprints.isEmpty()) {
@@ -677,7 +694,7 @@ public final class CipheronClient implements AutoCloseable {
                 if (certFile == null) {
                     errors.add("a network client speaks mutual TLS: tlsFiles(cert, key, ca)");
                 }
-                if (requestKey == null) {
+                if (requestSeed == null) {
                     errors.add("a network client signs its requests: requestKeyFile(path) or requestKey(key)");
                 }
                 if (serverUid != null || anyServer) {
@@ -690,12 +707,13 @@ public final class CipheronClient implements AutoCloseable {
             Plan.Retry r = retry == null ? null
                     : new Plan.Retry(retry.maxAttempts(), retry.initialBackoff(), retry.maxBackoff());
             Plan plan = new Plan(e, transport == Transport.HTTP, anyServer ? null : serverUid, certFile, keyFile, caFile,
-                    spiffeId, requestKey, requestPub, Map.copyOf(fingerprints), copy(contextPins), copy(writerPins),
+                    spiffeId, requestSeed == null ? null : new RequestKey(requestSeed), requestPub, Map.copyOf(fingerprints), copy(contextPins), copy(writerPins),
                     Map.copyOf(tenantPins), requirePins, null, maxMessage, connections, keysMaxAge, r, observer,
                     defaultTimeout);
             Core core = Dial.dial(plan);
             if (pinsDir != null) {
-                core.watchPins(pinsDir.toAbsolutePath().normalize(), pinsReload, inlineFingerprints, inlineContext);
+                core.watchPins(pinsDir.toAbsolutePath().normalize(), firstPins, pinsReload, inlineFingerprints,
+                        inlineContext);
             }
             return new CipheronClient(core);
         }

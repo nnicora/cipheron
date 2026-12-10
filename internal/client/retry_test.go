@@ -53,23 +53,33 @@ func (f *flaky) install(c *Client) {
 	}
 }
 
-// fault records the attempt and returns the next queued fault (nil: serve).
-func (f *flaky) fault(ctx context.Context, op string, nonce []byte) (error, bool) {
+// fault records the attempt and returns whether the fault is forwarded, the index of the attempt's nonce in nonces,
+// which the caller fills (sent) once the request is signed (a request is signed when it is sent: sendauth.go), and the
+// next queued fault (nil: serve).
+func (f *flaky) fault(ctx context.Context, op string) (bool, int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls[op]++
-	f.nonces = append(f.nonces, bytes.Clone(nonce))
+	f.nonces = append(f.nonces, nil)
 	if md, ok := metadata.FromOutgoingContext(ctx); ok {
 		f.ids = append(f.ids, strings.Join(md.Get(transport.RequestIDMetadataKey), ","))
 	} else {
 		f.ids = append(f.ids, "")
 	}
+	i := len(f.nonces) - 1
 	if len(f.faults) == 0 {
-		return nil, false
+		return false, i, nil
 	}
 	err := f.faults[0]
 	f.faults = f.faults[1:]
-	return err, f.forward
+	return f.forward, i, err
+}
+
+// sent records the nonce attempt i went out with.
+func (f *flaky) sent(i int, nonce []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nonces[i] = bytes.Clone(nonce)
 }
 
 func (f *flaky) count(op string) int {
@@ -78,48 +88,64 @@ func (f *flaky) count(op string) int {
 	return f.calls[op]
 }
 
-func flakyCall[Req interface{ GetRequestNonce() []byte }, Resp any](ctx context.Context, f *flaky, op string, r Req,
-	call func(context.Context, Req) (Resp, error)) (Resp, error) {
-	err, forward := f.fault(ctx, op, r.GetRequestNonce())
+// flakyCall is one attempt through the flaky layer: served by the connection (call), or answered by the next fault —
+// after the connection executed it, with forward. An attempt the fault answers alone was sent to the party that
+// answered it: it is signed (a.sign) as a transport signs a request it sends. The nonce recorded is the one sent.
+func flakyCall[Req interface{ GetRequestNonce() []byte }, Resp any](ctx context.Context, f *flaky, op string,
+	a *sendAuth, r Req, call func(context.Context, *sendAuth, Req) (Resp, error),
+) (Resp, error) {
+	forward, i, err := f.fault(ctx, op)
+	defer func() {
+		if a == nil {
+			f.sent(i, r.GetRequestNonce())
+		} else if nonce, _, ok := a.sent(); ok {
+			f.sent(i, nonce)
+		}
+	}()
 	if err == nil {
-		return call(ctx, r)
+		return call(ctx, a, r)
 	}
 	var zero Resp
 	if forward {
-		_, _ = call(ctx, r)
+		_, _ = call(ctx, a, r)
+	} else if a != nil {
+		_ = a.sign()
 	}
 	return zero, err
 }
 
 func (r *flakyRPC) PublicKey(ctx context.Context, q *cipheronv1.PublicKeyRequest) (*cipheronv1.PublicKeyResponse, error) {
-	return flakyCall(ctx, r.f, "PublicKey", q, r.rpc.PublicKey)
+	return flakyCall(ctx, r.f, "PublicKey", nil, q,
+		func(ctx context.Context, _ *sendAuth, q *cipheronv1.PublicKeyRequest) (*cipheronv1.PublicKeyResponse, error) {
+			return r.rpc.PublicKey(ctx, q)
+		})
 }
-func (r *flakyRPC) Encrypt(ctx context.Context, q *cipheronv1.EncryptRequest) (*cipheronv1.EncryptResponse, error) {
-	return flakyCall(ctx, r.f, "Encrypt", q, r.rpc.Encrypt)
+func (r *flakyRPC) Encrypt(ctx context.Context, a *sendAuth, q *cipheronv1.EncryptRequest) (*cipheronv1.EncryptResponse, error) {
+	return flakyCall(ctx, r.f, "Encrypt", a, q, r.rpc.Encrypt)
 }
-func (r *flakyRPC) Decrypt(ctx context.Context, q *cipheronv1.DecryptRequest) (*cipheronv1.DecryptResponse, error) {
-	return flakyCall(ctx, r.f, "Decrypt", q, r.rpc.Decrypt)
+func (r *flakyRPC) Decrypt(ctx context.Context, a *sendAuth, q *cipheronv1.DecryptRequest) (*cipheronv1.DecryptResponse, error) {
+	return flakyCall(ctx, r.f, "Decrypt", a, q, r.rpc.Decrypt)
 }
-func (r *flakyRPC) Sign(ctx context.Context, q *cipheronv1.SignRequest) (*cipheronv1.SignResponse, error) {
-	return flakyCall(ctx, r.f, "Sign", q, r.rpc.Sign)
+func (r *flakyRPC) Sign(ctx context.Context, a *sendAuth, q *cipheronv1.SignRequest) (*cipheronv1.SignResponse, error) {
+	return flakyCall(ctx, r.f, "Sign", a, q, r.rpc.Sign)
 }
-func (r *flakyRPC) ReEncrypt(ctx context.Context, q *cipheronv1.ReEncryptRequest) (*cipheronv1.ReEncryptResponse, error) {
-	return flakyCall(ctx, r.f, "ReEncrypt", q, r.rpc.ReEncrypt)
+func (r *flakyRPC) ReEncrypt(ctx context.Context, a *sendAuth, q *cipheronv1.ReEncryptRequest) (*cipheronv1.ReEncryptResponse, error) {
+	return flakyCall(ctx, r.f, "ReEncrypt", a, q, r.rpc.ReEncrypt)
 }
-func (r *flakyRPC) CreateTenantKey(ctx context.Context, q *cipheronv1.CreateTenantKeyRequest) (*cipheronv1.CreateTenantKeyResponse, error) {
-	return flakyCall(ctx, r.f, "CreateTenantKey", q, r.rpc.CreateTenantKey)
+func (r *flakyRPC) CreateTenantKey(ctx context.Context, a *sendAuth, q *cipheronv1.CreateTenantKeyRequest) (*cipheronv1.CreateTenantKeyResponse, error) {
+	return flakyCall(ctx, r.f, "CreateTenantKey", a, q, r.rpc.CreateTenantKey)
 }
-func (r *flakyRPC) RewrapTenantKey(ctx context.Context, q *cipheronv1.RewrapTenantKeyRequest) (*cipheronv1.RewrapTenantKeyResponse, error) {
-	return flakyCall(ctx, r.f, "RewrapTenantKey", q, r.rpc.RewrapTenantKey)
+func (r *flakyRPC) RewrapTenantKey(ctx context.Context, a *sendAuth, q *cipheronv1.RewrapTenantKeyRequest) (*cipheronv1.RewrapTenantKeyResponse, error) {
+	return flakyCall(ctx, r.f, "RewrapTenantKey", a, q, r.rpc.RewrapTenantKey)
 }
-func (r *flakyRPC) EncryptBatch(ctx context.Context, q *cipheronv1.EncryptBatchRequest) (*cipheronv1.EncryptBatchResponse, error) {
-	return flakyCall(ctx, r.f, "EncryptBatch", q, r.rpc.EncryptBatch)
+func (r *flakyRPC) EncryptBatch(ctx context.Context, a *sendAuth, q *cipheronv1.EncryptBatchRequest) (*cipheronv1.EncryptBatchResponse, error) {
+	return flakyCall(ctx, r.f, "EncryptBatch", a, q, r.rpc.EncryptBatch)
 }
-func (r *flakyRPC) DecryptBatch(ctx context.Context, q *cipheronv1.DecryptBatchRequest) (*cipheronv1.DecryptBatchResponse, error) {
-	return flakyCall(ctx, r.f, "DecryptBatch", q, r.rpc.DecryptBatch)
+func (r *flakyRPC) DecryptBatch(ctx context.Context, a *sendAuth, q *cipheronv1.DecryptBatchRequest) (*cipheronv1.DecryptBatchResponse, error) {
+	return flakyCall(ctx, r.f, "DecryptBatch", a, q, r.rpc.DecryptBatch)
 }
-func (r *flakyRPC) RewrapTenantKeyBatch(ctx context.Context, q *cipheronv1.RewrapTenantKeyBatchRequest) (*cipheronv1.RewrapTenantKeyBatchResponse, error) {
-	return flakyCall(ctx, r.f, "RewrapTenantKeyBatch", q, r.rpc.RewrapTenantKeyBatch)
+func (r *flakyRPC) RewrapTenantKeyBatch(ctx context.Context, a *sendAuth, q *cipheronv1.RewrapTenantKeyBatchRequest) (*cipheronv1.RewrapTenantKeyBatchResponse, error) {
+	return flakyCall(ctx, r.f, "RewrapTenantKeyBatch", a, q, r.rpc.RewrapTenantKeyBatch)
 }
 
 // refusal is a status with cipheron's ErrorInfo reason (none when "") and a RetryInfo of delay (none when < 0).

@@ -137,8 +137,7 @@ func checkReEncryptItems(items []BatchItem) error {
 }
 
 func (c *Client) encryptBatchOnce(ctx context.Context, s scope, items []BatchItem) ([]BatchResult, error) {
-	req := &cipheronv1.EncryptBatchRequest{Profile: s.profile, Tenant: s.tenant, TenantKey: s.blob,
-		RequestNonce: newNonce()}
+	req := &cipheronv1.EncryptBatchRequest{Profile: s.profile, Tenant: s.tenant, TenantKey: s.blob}
 	digests := make([][sha256.Size]byte, len(items))
 	req.Items = make([]*cipheronv1.EncryptBatchItem, len(items))
 	// Each item sealed to cipheron's key on its own (parallel.go): the first failure in index order is the error.
@@ -155,17 +154,19 @@ func (c *Client) encryptBatchOnce(ctx context.Context, s scope, items []BatchIte
 		return nil, err
 	}
 	reqDigest := transport.BatchDigest(digests)
-	auth, err := c.auth(s.profile, transport.OpEncryptBatch, req.GetRequestNonce(), reqDigest)
+	a := c.signer(s.profile, transport.OpEncryptBatch, reqDigest, func(n []byte, au *cipheronv1.RequestAuth) {
+		req.RequestNonce, req.Auth = n, au
+	})
+	resp, err := c.pick().EncryptBatch(ctx, a, req)
 	if err != nil {
 		return nil, err
 	}
-	req.Auth = auth
-	resp, err := c.pick().EncryptBatch(ctx, req)
+	nonce, auth, err := a.sentAuth()
 	if err != nil {
 		return nil, err
 	}
 	res := resp.GetResults()
-	if err := c.verifyBatch(ctx, s, transport.OpEncryptBatch, req.GetRequestNonce(), auth, reqDigest, resp.GetResponseSignature(),
+	if err := c.verifyBatch(ctx, s, transport.OpEncryptBatch, nonce, auth, reqDigest, resp.GetResponseSignature(),
 		len(res), len(items), func(i int) [sha256.Size]byte {
 			if e := res[i].GetError(); e != nil {
 				return transport.ItemErrorDigest(e.GetCode(), e.GetReason(), e.GetMessage())
@@ -207,24 +208,26 @@ func (c *Client) decryptBatchOnce(ctx context.Context, s scope, items []BatchIte
 	}
 	recipient := sk.PublicKey().Bytes()
 	req := &cipheronv1.DecryptBatchRequest{Profile: s.profile, RecipientPublicKey: recipient, Tenant: s.tenant,
-		TenantKey: s.blob, RequestNonce: newNonce()}
+		TenantKey: s.blob}
 	digests := make([][sha256.Size]byte, len(items))
 	for i, it := range items {
 		req.Items = append(req.Items, &cipheronv1.DecryptBatchItem{Ciphertext: it.Data, AssociatedData: it.AssociatedData})
 		digests[i] = transport.DecryptDigestAAD(recipient, it.Data, s.tenant, s.blob, it.AssociatedData)
 	}
 	reqDigest := transport.BatchDigest(digests)
-	auth, err := c.auth(s.profile, transport.OpDecryptBatch, req.GetRequestNonce(), reqDigest)
+	a := c.signer(s.profile, transport.OpDecryptBatch, reqDigest, func(n []byte, au *cipheronv1.RequestAuth) {
+		req.RequestNonce, req.Auth = n, au
+	})
+	resp, err := c.pick().DecryptBatch(ctx, a, req)
 	if err != nil {
 		return nil, err
 	}
-	req.Auth = auth
-	resp, err := c.pick().DecryptBatch(ctx, req)
+	nonce, auth, err := a.sentAuth()
 	if err != nil {
 		return nil, err
 	}
 	res := resp.GetResults()
-	if err := c.verifyBatch(ctx, s, transport.OpDecryptBatch, req.GetRequestNonce(), auth, reqDigest, resp.GetResponseSignature(),
+	if err := c.verifyBatch(ctx, s, transport.OpDecryptBatch, nonce, auth, reqDigest, resp.GetResponseSignature(),
 		len(res), len(items), func(i int) [sha256.Size]byte {
 			if e := res[i].GetError(); e != nil {
 				return transport.ItemErrorDigest(e.GetCode(), e.GetReason(), e.GetMessage())
@@ -272,8 +275,7 @@ func (c *Client) reencryptBatchOnce(ctx context.Context, s scope, items []BatchI
 		}
 		sizes[i] = len(it.Data) - kid.Overhead()
 	}
-	req := &cipheronv1.ReEncryptBatchRequest{Profile: s.profile, Tenant: s.tenant, TenantKey: s.blob, ToTenantKey: to,
-		RequestNonce: newNonce()}
+	req := &cipheronv1.ReEncryptBatchRequest{Profile: s.profile, Tenant: s.tenant, TenantKey: s.blob, ToTenantKey: to}
 	digests := make([][sha256.Size]byte, len(items))
 	for i, it := range items {
 		req.Items = append(req.Items, &cipheronv1.ReEncryptBatchItem{Ciphertext: it.Data, AssociatedData: it.AssociatedData,
@@ -282,17 +284,19 @@ func (c *Client) reencryptBatchOnce(ctx context.Context, s scope, items []BatchI
 			AssociatedData: it.AssociatedData, ToAssociatedData: it.ToAssociatedData})
 	}
 	reqDigest := transport.BatchDigest(digests)
-	auth, err := c.auth(s.profile, transport.OpReEncryptBatch, req.GetRequestNonce(), reqDigest)
+	a := c.signer(s.profile, transport.OpReEncryptBatch, reqDigest, func(n []byte, au *cipheronv1.RequestAuth) {
+		req.RequestNonce, req.Auth = n, au
+	})
+	resp, err := c.pick().ReEncryptBatch(ctx, a, req)
 	if err != nil {
 		return nil, err
 	}
-	req.Auth = auth
-	resp, err := c.pick().ReEncryptBatch(ctx, req)
+	nonce, auth, err := a.sentAuth()
 	if err != nil {
 		return nil, err
 	}
 	res := resp.GetResults()
-	if err := c.verifyBatch(ctx, s, transport.OpReEncryptBatch, req.GetRequestNonce(), auth, reqDigest, resp.GetResponseSignature(),
+	if err := c.verifyBatch(ctx, s, transport.OpReEncryptBatch, nonce, auth, reqDigest, resp.GetResponseSignature(),
 		len(res), len(items), func(i int) [sha256.Size]byte {
 			if e := res[i].GetError(); e != nil {
 				return transport.ItemErrorDigest(e.GetCode(), e.GetReason(), e.GetMessage())
@@ -481,24 +485,26 @@ func (c *Client) RewrapTenantKeyBatch(ctx context.Context, profile string, keys 
 
 func (c *Client) rewrapBatchOnce(ctx context.Context, s scope, keys []TenantKeyRef, olds []*transport.TenantKeyHeader,
 ) ([]TenantKeyResult, error) {
-	req := &cipheronv1.RewrapTenantKeyBatchRequest{Profile: s.profile, RequestNonce: newNonce()}
+	req := &cipheronv1.RewrapTenantKeyBatchRequest{Profile: s.profile}
 	digests := make([][sha256.Size]byte, len(keys))
 	for i, r := range keys {
 		req.Items = append(req.Items, &cipheronv1.RewrapTenantKeyBatchItem{Tenant: r.Tenant, TenantKey: r.Blob})
 		digests[i] = transport.RewrapTenantKeyDigest(r.Tenant, r.Blob)
 	}
 	reqDigest := transport.BatchDigest(digests)
-	auth, err := c.auth(s.profile, transport.OpRewrapTenantKeyBatch, req.GetRequestNonce(), reqDigest)
+	a := c.signer(s.profile, transport.OpRewrapTenantKeyBatch, reqDigest, func(n []byte, au *cipheronv1.RequestAuth) {
+		req.RequestNonce, req.Auth = n, au
+	})
+	resp, err := c.pick().RewrapTenantKeyBatch(ctx, a, req)
 	if err != nil {
 		return nil, err
 	}
-	req.Auth = auth
-	resp, err := c.pick().RewrapTenantKeyBatch(ctx, req)
+	nonce, auth, err := a.sentAuth()
 	if err != nil {
 		return nil, err
 	}
 	res := resp.GetResults()
-	if err := c.verifyBatch(ctx, s, transport.OpRewrapTenantKeyBatch, req.GetRequestNonce(), auth, reqDigest,
+	if err := c.verifyBatch(ctx, s, transport.OpRewrapTenantKeyBatch, nonce, auth, reqDigest,
 		resp.GetResponseSignature(), len(res), len(keys), func(i int) [sha256.Size]byte {
 			if e := res[i].GetError(); e != nil {
 				return transport.ItemErrorDigest(e.GetCode(), e.GetReason(), e.GetMessage())
@@ -604,19 +610,19 @@ func (c *Client) reencryptAcrossOnce(ctx context.Context, fs, ts scope, cipherte
 	}
 	n := len(ciphertext) - kid.Overhead()
 	ext := transport.ReEncryptExt{AssociatedData: co.aad, ToAssociatedData: co.toAAD, ToProfile: ts.profile, ToTenant: ts.tenant}
-	nonce := newNonce()
 	reqDigest := transport.ReEncryptDigestExt(ciphertext, fs.tenant, fs.blob, ts.blob, ext)
-	auth, err := c.auth(fs.profile, transport.OpReEncrypt, nonce, reqDigest)
+	req := &cipheronv1.ReEncryptRequest{Profile: fs.profile, Ciphertext: ciphertext, Tenant: fs.tenant,
+		TenantKey: fs.blob, ToTenantKey: ts.blob, AssociatedData: co.aad, ToAssociatedData: co.toAAD,
+		ToProfile: ts.profile, ToTenant: ts.tenant}
+	// One nonce, both signatures made when the request is sent: the source profile's (auth) and the target's (to_auth).
+	a := newSendAuth(c, reqDigest, func(n []byte, auths []*cipheronv1.RequestAuth) {
+		req.RequestNonce, req.Auth, req.ToAuth = n, auths[0], auths[1]
+	}, authSlot{profile: fs.profile, op: transport.OpReEncrypt}, authSlot{profile: ts.profile, op: transport.OpReEncrypt})
+	resp, err := c.pick().ReEncrypt(ctx, a, req)
 	if err != nil {
 		return nil, err
 	}
-	toAuth, err := c.auth(ts.profile, transport.OpReEncrypt, nonce, reqDigest)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.pick().ReEncrypt(ctx, &cipheronv1.ReEncryptRequest{Profile: fs.profile, Ciphertext: ciphertext,
-		Tenant: fs.tenant, TenantKey: fs.blob, ToTenantKey: ts.blob, RequestNonce: nonce, Auth: auth,
-		AssociatedData: co.aad, ToAssociatedData: co.toAAD, ToProfile: ts.profile, ToTenant: ts.tenant, ToAuth: toAuth})
+	nonce, auth, err := a.sentAuth()
 	if err != nil {
 		return nil, err
 	}

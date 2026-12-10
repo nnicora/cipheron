@@ -62,9 +62,9 @@ public final class Core implements AutoCloseable {
     final Plan plan;
     private final Rpc[] rpcs;
     private final AtomicLong next = new AtomicLong();
-    final IdentityState id;
     private final AtomicReference<PinSet> pins;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final java.util.concurrent.CountDownLatch closing = new java.util.concurrent.CountDownLatch(1);
 
     private final ConcurrentHashMap<String, ProfileKeys> keys = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Boolean> refused = new ConcurrentHashMap<>();
@@ -73,10 +73,9 @@ public final class Core implements AutoCloseable {
     private final ConcurrentHashMap<String, Freshness> fresh = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CompletableFuture<ProfileKeys>> inflight = new ConcurrentHashMap<>();
 
-    Core(Plan plan, Rpc[] rpcs, IdentityState id) {
+    Core(Plan plan, Rpc[] rpcs) {
         this.plan = plan;
         this.rpcs = rpcs;
-        this.id = id;
         this.pins = new AtomicReference<>(new PinSet(plan.fingerprints(), plan.contextPins(), plan.writerPins()));
     }
 
@@ -137,12 +136,15 @@ public final class Core implements AutoCloseable {
     private java.util.concurrent.ScheduledExecutorService reloader;
 
     /**
-     * Re-reads the pins directory every {@code every}: the directory's pins replace the last ones read, the inline
-     * pins stay; a read that fails keeps the last good pins and tells the observer ({@code pins_reload_failed}),
-     * never failing open.
+     * Re-reads the pins directory every {@code every} ({@link LivePins}, which fails closed): a read that is applied
+     * replaces the pins in force whole; one that is not keeps them, and the observer is told
+     * ({@code pins_reload_failed}).
+     *
+     * @param first the read the client was built with
      */
-    public void watchPins(java.nio.file.Path dir, java.time.Duration every, java.util.Map<String, String> inlineFps,
-            java.util.Map<String, List<String>> inlineCtx) {
+    public void watchPins(java.nio.file.Path dir, PinsDir.Pins first, java.time.Duration every,
+            java.util.Map<String, String> inlineFps, java.util.Map<String, List<String>> inlineCtx) {
+        LivePins live = new LivePins(dir, first, inlineFps, inlineCtx, plan.writerPins(), this::tell);
         java.util.concurrent.ScheduledExecutorService ex = java.util.concurrent.Executors
                 .newSingleThreadScheduledExecutor(r -> {
                     Thread t = new Thread(r, "cipheron-pins");
@@ -152,29 +154,12 @@ public final class Core implements AutoCloseable {
         reloader = ex;
         ex.scheduleWithFixedDelay(() -> {
             try {
-                PinsDir.Pins d = PinsDir.read(dir);
-                java.util.Map<String, String> fps = new java.util.HashMap<>(inlineFps);
-                for (java.util.Map.Entry<String, String> e : d.fingerprints().entrySet()) {
-                    String inline = inlineFps.get(e.getKey());
-                    if (inline != null && !inline.equals(e.getValue())) {
-                        throw new java.io.IOException("the directory pins " + e.getKey() + " to another fingerprint "
-                                + "than the client's own option");
-                    }
-                    fps.put(e.getKey(), e.getValue());
-                }
-                java.util.Map<String, List<String>> ctx = new java.util.HashMap<>(inlineCtx);
-                d.context().forEach((k, v) -> {
-                    List<String> joined = new ArrayList<>(ctx.getOrDefault(k, List.of()));
-                    v.stream().filter(x -> !joined.contains(x)).forEach(joined::add);
-                    ctx.put(k, List.copyOf(joined));
-                });
-                PinSet next = new PinSet(fps, ctx, plan.writerPins());
-                PinSet cur = pins.get();
-                if (!next.equals(cur)) {
+                PinSet next = live.reload();
+                if (next != null && !next.equals(pins.get())) {
                     pins.set(next);
                 }
             } catch (java.io.IOException | RuntimeException e) {
-                tell("", "pins_reload_failed");
+                // Not applied: the pins in force stay (reported by reload).
             }
         }, every.toMillis(), every.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
     }
@@ -184,17 +169,16 @@ public final class Core implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
+        closing.countDown(); // ends every retry and start-barrier wait (sleep)
+        if (plan.requestKey() != null) {
+            plan.requestKey().wipe();
+        }
         if (reloader != null) {
             reloader.shutdownNow();
         }
         for (Rpc r : rpcs) {
             r.close();
         }
-    }
-
-    /** The last identity refusal of a connection attempt, or null. */
-    public Throwable lastIdentityFailure() {
-        return id.last();
     }
 
     Rpc pick() {
@@ -291,9 +275,6 @@ public final class Core implements AutoCloseable {
                 if (c.retry() == Refusals.Retry.NEVER) {
                     throw f;
                 }
-                if ("unavailable".equals(c.name()) && id.last() != null) {
-                    throw f;
-                }
                 Duration hint = f.retryDelay() == null ? Duration.ZERO : f.retryDelay();
                 if (hint.compareTo(p.maxBackoff()) > 0) {
                     throw f;
@@ -312,9 +293,15 @@ public final class Core implements AutoCloseable {
         }
     }
 
-    private static void sleep(Duration d) {
+    /**
+     * Waits {@code d} — a retry's backoff, a {@code CIPHERON_STARTING} wait — unless the client is closed first: then
+     * the wait ends at once, closed (deep revision 2026-12-10, CL-10).
+     */
+    private void sleep(Duration d) {
         try {
-            Thread.sleep(d.toMillis(), d.toNanosPart() % 1_000_000);
+            if (closing.await(d.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS)) {
+                throw new ClosedException("cipheron: the client is closed");
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new CipheronException("cipheron: interrupted", e);
@@ -566,7 +553,7 @@ public final class Core implements AutoCloseable {
         Cipheron.PublicKeyResponse resp = retryCall(call, profile, () -> {
             nonce[0] = newNonce();
             return pick().call(Op.PUBLIC_KEY, Cipheron.PublicKeyRequest.newBuilder().setProfile(profile)
-                    .setRequestNonce(ByteString.copyFrom(nonce[0])).build(), call.requestId(), call.deadline());
+                    .setRequestNonce(ByteString.copyFrom(nonce[0])).build(), null, call.requestId(), call.deadline());
         });
         String tenancy = tenancyOf(resp.getTenancyValue());
         if (tenancy == null) {
@@ -814,19 +801,18 @@ public final class Core implements AutoCloseable {
         }
     }
 
-    /** The request's auth, signed now; null without a request key. */
+    /**
+     * The request's auth, signed now; null without a request key. Called as the request is sent ({@link SendAuth}),
+     * never when it is built.
+     */
     Cipheron.RequestAuth auth(String profile, String op, byte[] nonce, byte[] digest) {
         open();
         if (plan.requestKey() == null) {
             return null;
         }
         long ts = System.currentTimeMillis();
-        try {
-            byte[] sig = Ed25519.sign(plan.requestKey(), Transcripts.request(profile, op, ts, nonce, digest));
-            return Cipheron.RequestAuth.newBuilder().setTimestampMs(ts).setSignature(ByteString.copyFrom(sig)).build();
-        } catch (GeneralSecurityException e) {
-            throw new CipheronException("cipheron: signing the request: " + e.getMessage(), e);
-        }
+        byte[] sig = plan.requestKey().sign(Transcripts.request(profile, op, ts, nonce, digest));
+        return Cipheron.RequestAuth.newBuilder().setTimestampMs(ts).setSignature(ByteString.copyFrom(sig)).build();
     }
 
     static byte[] sigOf(Cipheron.RequestAuth a) {
@@ -1009,19 +995,15 @@ public final class Core implements AutoCloseable {
 
     private byte[] encryptOnce(Call call, Scope s, byte[] plaintext, byte[] aad) throws RpcFailure {
         Hpke.Sealed sealed = seal(s, "encrypt", plaintext);
-        byte[] nonce = newNonce();
         byte[] reqDigest = io.github.nnicora.cipheron.internal.wire.Digests.encrypt(sealed.enc(), sealed.ciphertext(),
                 s.tenant(), s.blob(), aad);
-        Cipheron.RequestAuth auth = auth(s.profile(), "encrypt", nonce, reqDigest);
+        SendAuth a = new SendAuth(this, reqDigest, "encrypt", s.profile());
         Cipheron.EncryptRequest.Builder b = Cipheron.EncryptRequest.newBuilder().setProfile(s.profile())
-                .setEnc(bs(sealed.enc())).setSealedPlaintext(bs(sealed.ciphertext())).setRequestNonce(bs(nonce))
+                .setEnc(bs(sealed.enc())).setSealedPlaintext(bs(sealed.ciphertext()))
                 .setTenant(s.tenant()).setTenantKey(bs(s.blob())).setAssociatedData(bs(aad));
-        if (auth != null) {
-            b.setAuth(auth);
-        }
         Cipheron.EncryptResponse resp;
         try {
-            resp = pick().call(Op.ENCRYPT, b.build(), call.requestId(), call.deadline());
+            resp = pick().call(Op.ENCRYPT, a.placeholders(b.build()), a, call.requestId(), call.deadline());
         } catch (RpcFailure f) {
             if (f.code() == Refusals.INVALID_ARGUMENT) {
                 throw suspect(call, s.profile(), f);
@@ -1029,7 +1011,7 @@ public final class Core implements AutoCloseable {
             throw f;
         }
         byte[] ct = resp.getCiphertext().toByteArray();
-        verifyResponse(call, s.profile(), s.k(), "encrypt", nonce, auth, reqDigest,
+        verifyResponse(call, s.profile(), s.k(), "encrypt", a.nonce(), a.auth(), reqDigest,
                 io.github.nnicora.cipheron.internal.wire.Digests.ciphertextResponse(ct),
                 resp.getResponseSignature().toByteArray());
         checkCiphertext(s, ct, plaintext.length, s.h() == null ? null : s.h().keyId(), aad != null && aad.length > 0);
@@ -1066,20 +1048,17 @@ public final class Core implements AutoCloseable {
             throw new CipheronException("cipheron: a one-time key: " + e.getMessage(), e);
         }
         byte[] recipient = io.github.nnicora.cipheron.internal.crypto.P256.encode(one.getPublic());
-        byte[] nonce = newNonce();
         byte[] reqDigest = io.github.nnicora.cipheron.internal.wire.Digests.decrypt(recipient, ciphertext, s.tenant(),
                 s.blob(), aad);
-        Cipheron.RequestAuth auth = auth(s.profile(), "decrypt", nonce, reqDigest);
+        SendAuth a = new SendAuth(this, reqDigest, "decrypt", s.profile());
         Cipheron.DecryptRequest.Builder b = Cipheron.DecryptRequest.newBuilder().setProfile(s.profile())
-                .setRecipientPublicKey(bs(recipient)).setCiphertext(bs(ciphertext)).setRequestNonce(bs(nonce))
+                .setRecipientPublicKey(bs(recipient)).setCiphertext(bs(ciphertext))
                 .setTenant(s.tenant()).setTenantKey(bs(s.blob())).setAssociatedData(bs(aad));
-        if (auth != null) {
-            b.setAuth(auth);
-        }
-        Cipheron.DecryptResponse resp = pick().call(Op.DECRYPT, b.build(), call.requestId(), call.deadline());
+        Cipheron.DecryptResponse resp = pick().call(Op.DECRYPT, a.placeholders(b.build()), a,
+                call.requestId(), call.deadline());
         byte[] enc = resp.getEnc().toByteArray();
         byte[] sealed = resp.getSealedPlaintext().toByteArray();
-        verifyResponse(call, s.profile(), s.k(), "decrypt", nonce, auth, reqDigest,
+        verifyResponse(call, s.profile(), s.k(), "decrypt", a.nonce(), a.auth(), reqDigest,
                 io.github.nnicora.cipheron.internal.wire.Digests.decryptResponse(recipient, enc, sealed),
                 resp.getResponseSignature().toByteArray());
         try {
@@ -1099,19 +1078,16 @@ public final class Core implements AutoCloseable {
             byte[] aad, byte[] toAad) throws RpcFailure {
         Ciphertexts.KeyId kid = parseCiphertext(s, ciphertext, aad);
         int n = ciphertext.length - kid.overhead();
-        byte[] nonce = newNonce();
         byte[] reqDigest = io.github.nnicora.cipheron.internal.wire.Digests.reEncrypt(ciphertext, s.tenant(), s.blob(),
                 to, aad, toAad, "", "");
-        Cipheron.RequestAuth auth = auth(s.profile(), "reencrypt", nonce, reqDigest);
+        SendAuth a = new SendAuth(this, reqDigest, "reencrypt", s.profile());
         Cipheron.ReEncryptRequest.Builder b = Cipheron.ReEncryptRequest.newBuilder().setProfile(s.profile())
                 .setCiphertext(bs(ciphertext)).setTenant(s.tenant()).setTenantKey(bs(s.blob())).setToTenantKey(bs(to))
-                .setRequestNonce(bs(nonce)).setAssociatedData(bs(aad)).setToAssociatedData(bs(toAad));
-        if (auth != null) {
-            b.setAuth(auth);
-        }
-        Cipheron.ReEncryptResponse resp = pick().call(Op.RE_ENCRYPT, b.build(), call.requestId(), call.deadline());
+                .setAssociatedData(bs(aad)).setToAssociatedData(bs(toAad));
+        Cipheron.ReEncryptResponse resp = pick().call(Op.RE_ENCRYPT, a.placeholders(b.build()), a,
+                call.requestId(), call.deadline());
         byte[] ct = resp.getCiphertext().toByteArray();
-        verifyResponse(call, s.profile(), s.k(), "reencrypt", nonce, auth, reqDigest,
+        verifyResponse(call, s.profile(), s.k(), "reencrypt", a.nonce(), a.auth(), reqDigest,
                 io.github.nnicora.cipheron.internal.wire.Digests.ciphertextResponse(ct),
                 resp.getResponseSignature().toByteArray());
         checkCiphertext(s, ct, n, toHeader == null ? null : toHeader.keyId(), toAad != null && toAad.length > 0);
@@ -1127,19 +1103,15 @@ public final class Core implements AutoCloseable {
 
     private Signed signOnce(Call call, Scope s, byte[] data) throws RpcFailure {
         Hpke.Sealed sealed = seal(s, "sign", data);
-        byte[] nonce = newNonce();
         byte[] reqDigest = io.github.nnicora.cipheron.internal.wire.Digests.sign(sealed.enc(), sealed.ciphertext(),
                 s.tenant(), s.blob());
-        Cipheron.RequestAuth auth = auth(s.profile(), "sign", nonce, reqDigest);
+        SendAuth a = new SendAuth(this, reqDigest, "sign", s.profile());
         Cipheron.SignRequest.Builder b = Cipheron.SignRequest.newBuilder().setProfile(s.profile())
-                .setEnc(bs(sealed.enc())).setSealedData(bs(sealed.ciphertext())).setRequestNonce(bs(nonce))
+                .setEnc(bs(sealed.enc())).setSealedData(bs(sealed.ciphertext()))
                 .setTenant(s.tenant()).setTenantKey(bs(s.blob()));
-        if (auth != null) {
-            b.setAuth(auth);
-        }
         Cipheron.SignResponse resp;
         try {
-            resp = pick().call(Op.SIGN, b.build(), call.requestId(), call.deadline());
+            resp = pick().call(Op.SIGN, a.placeholders(b.build()), a, call.requestId(), call.deadline());
         } catch (RpcFailure f) {
             if (f.code() == Refusals.INVALID_ARGUMENT) {
                 throw suspect(call, s.profile(), f);
@@ -1148,7 +1120,7 @@ public final class Core implements AutoCloseable {
         }
         byte[] sig = resp.getSignature().toByteArray();
         byte[] keyId = resp.getKeyId().toByteArray();
-        verifyResponse(call, s.profile(), s.k(), "sign", nonce, auth, reqDigest,
+        verifyResponse(call, s.profile(), s.k(), "sign", a.nonce(), a.auth(), reqDigest,
                 io.github.nnicora.cipheron.internal.wire.Digests.signResponse(sig, keyId),
                 resp.getResponseSignature().toByteArray());
         if (sig.length != Ed25519.SIGNATURE_LEN || keyId.length != SigningKeys.KEY_ID_LEN) {
@@ -1314,20 +1286,16 @@ public final class Core implements AutoCloseable {
         }
         ProfileKeys k = wrappedKeys(call, profile);
         return afterStart(call, profile, () -> {
-            byte[] nonce = newNonce();
             byte[] reqDigest = io.github.nnicora.cipheron.internal.wire.Digests.provision(tenant);
-            Cipheron.RequestAuth auth = auth(profile, "provision", nonce, reqDigest);
+            SendAuth a = new SendAuth(this, reqDigest, "provision", profile);
             Cipheron.CreateTenantKeyRequest.Builder b = Cipheron.CreateTenantKeyRequest.newBuilder()
-                    .setProfile(profile).setTenant(tenant).setRequestNonce(bs(nonce));
-            if (auth != null) {
-                b.setAuth(auth);
-            }
-            Cipheron.CreateTenantKeyResponse resp = pick().call(Op.CREATE_TENANT_KEY, b.build(), call.requestId(),
-                    call.deadline());
+                    .setProfile(profile).setTenant(tenant);
+            Cipheron.CreateTenantKeyResponse resp = pick().call(Op.CREATE_TENANT_KEY, a.placeholders(b.build()), a,
+                    call.requestId(), call.deadline());
             byte[] blob = resp.getTenantKey().toByteArray();
             byte[] pub = resp.getSigningPublicKey().toByteArray();
             String fp = resp.getFingerprint();
-            verifyResponse(call, profile, k, "provision", nonce, auth, reqDigest,
+            verifyResponse(call, profile, k, "provision", a.nonce(), a.auth(), reqDigest,
                     io.github.nnicora.cipheron.internal.wire.Digests.tenantKeyResponse(blob, pub, fp),
                     resp.getResponseSignature().toByteArray());
             TenantKeys.Header h = tenantKeyAnswer(profile, tenant, blob, pub, fp);
@@ -1341,20 +1309,16 @@ public final class Core implements AutoCloseable {
         fits(profile, 2L * blob.length + Bytes.utf8(tenant).length);
         ProfileKeys k = wrappedKeys(call, profile);
         return afterStart(call, profile, () -> {
-            byte[] nonce = newNonce();
             byte[] reqDigest = io.github.nnicora.cipheron.internal.wire.Digests.rewrapTenantKey(tenant, blob);
-            Cipheron.RequestAuth auth = auth(profile, "rewrap-tenant-key", nonce, reqDigest);
+            SendAuth a = new SendAuth(this, reqDigest, "rewrap-tenant-key", profile);
             Cipheron.RewrapTenantKeyRequest.Builder b = Cipheron.RewrapTenantKeyRequest.newBuilder()
-                    .setProfile(profile).setTenant(tenant).setTenantKey(bs(blob)).setRequestNonce(bs(nonce));
-            if (auth != null) {
-                b.setAuth(auth);
-            }
-            Cipheron.RewrapTenantKeyResponse resp = pick().call(Op.REWRAP_TENANT_KEY, b.build(), call.requestId(),
-                    call.deadline());
+                    .setProfile(profile).setTenant(tenant).setTenantKey(bs(blob));
+            Cipheron.RewrapTenantKeyResponse resp = pick().call(Op.REWRAP_TENANT_KEY, a.placeholders(b.build()), a,
+                    call.requestId(), call.deadline());
             byte[] nb = resp.getTenantKey().toByteArray();
             byte[] pub = resp.getSigningPublicKey().toByteArray();
             String fp = resp.getFingerprint();
-            verifyResponse(call, profile, k, "rewrap-tenant-key", nonce, auth, reqDigest,
+            verifyResponse(call, profile, k, "rewrap-tenant-key", a.nonce(), a.auth(), reqDigest,
                     io.github.nnicora.cipheron.internal.wire.Digests.tenantKeyResponse(nb, pub, fp),
                     resp.getResponseSignature().toByteArray());
             TenantKeys.Header h = rewrapAnswer(profile, tenant, old, nb, pub, fp);
@@ -1651,9 +1615,8 @@ public final class Core implements AutoCloseable {
     }
 
     private List<ItemResult> encryptBatchOnce(Call call, Scope s, List<Item> items) throws RpcFailure {
-        byte[] nonce = newNonce();
         Cipheron.EncryptBatchRequest.Builder req = Cipheron.EncryptBatchRequest.newBuilder().setProfile(s.profile())
-                .setTenant(s.tenant()).setTenantKey(bs(s.blob())).setRequestNonce(bs(nonce));
+                .setTenant(s.tenant()).setTenantKey(bs(s.blob()));
         byte[][] digests = new byte[items.size()][];
         for (int i = 0; i < items.size(); i++) {
             Item it = items.get(i);
@@ -1664,14 +1627,11 @@ public final class Core implements AutoCloseable {
                     s.tenant(), s.blob(), it.aad());
         }
         byte[] reqDigest = io.github.nnicora.cipheron.internal.wire.Digests.batch(digests);
-        Cipheron.RequestAuth auth = auth(s.profile(), "encrypt-batch", nonce, reqDigest);
-        if (auth != null) {
-            req.setAuth(auth);
-        }
-        Cipheron.EncryptBatchResponse resp = pick().call(Op.ENCRYPT_BATCH, req.build(), call.requestId(),
-                call.deadline());
+        SendAuth a = new SendAuth(this, reqDigest, "encrypt-batch", s.profile());
+        Cipheron.EncryptBatchResponse resp = pick().call(Op.ENCRYPT_BATCH, a.placeholders(req.build()), a,
+                call.requestId(), call.deadline());
         List<Cipheron.EncryptBatchResult> res = resp.getResultsList();
-        verifyBatch(call, s, "encrypt-batch", nonce, auth, reqDigest, resp.getResponseSignature().toByteArray(),
+        verifyBatch(call, s, "encrypt-batch", a.nonce(), a.auth(), reqDigest, resp.getResponseSignature().toByteArray(),
                 res.size(), items.size(), i -> res.get(i).hasError()
                         ? io.github.nnicora.cipheron.internal.wire.Digests.batchError(res.get(i).getError().getCode(),
                                 res.get(i).getError().getReason(), res.get(i).getError().getMessage())
@@ -1704,10 +1664,9 @@ public final class Core implements AutoCloseable {
             throw new CipheronException("cipheron: a one-time key: " + e.getMessage(), e);
         }
         byte[] recipient = io.github.nnicora.cipheron.internal.crypto.P256.encode(one.getPublic());
-        byte[] nonce = newNonce();
         Cipheron.DecryptBatchRequest.Builder req = Cipheron.DecryptBatchRequest.newBuilder().setProfile(s.profile())
                 .setRecipientPublicKey(bs(recipient)).setTenant(s.tenant()).setTenantKey(bs(s.blob()))
-                .setRequestNonce(bs(nonce));
+                ;
         byte[][] digests = new byte[items.size()][];
         for (int i = 0; i < items.size(); i++) {
             Item it = items.get(i);
@@ -1717,14 +1676,11 @@ public final class Core implements AutoCloseable {
                     s.blob(), it.aad());
         }
         byte[] reqDigest = io.github.nnicora.cipheron.internal.wire.Digests.batch(digests);
-        Cipheron.RequestAuth auth = auth(s.profile(), "decrypt-batch", nonce, reqDigest);
-        if (auth != null) {
-            req.setAuth(auth);
-        }
-        Cipheron.DecryptBatchResponse resp = pick().call(Op.DECRYPT_BATCH, req.build(), call.requestId(),
-                call.deadline());
+        SendAuth a = new SendAuth(this, reqDigest, "decrypt-batch", s.profile());
+        Cipheron.DecryptBatchResponse resp = pick().call(Op.DECRYPT_BATCH, a.placeholders(req.build()), a,
+                call.requestId(), call.deadline());
         List<Cipheron.DecryptBatchResult> res = resp.getResultsList();
-        verifyBatch(call, s, "decrypt-batch", nonce, auth, reqDigest, resp.getResponseSignature().toByteArray(),
+        verifyBatch(call, s, "decrypt-batch", a.nonce(), a.auth(), reqDigest, resp.getResponseSignature().toByteArray(),
                 res.size(), items.size(), i -> res.get(i).hasError()
                         ? io.github.nnicora.cipheron.internal.wire.Digests.batchError(res.get(i).getError().getCode(),
                                 res.get(i).getError().getReason(), res.get(i).getError().getMessage())
@@ -1760,9 +1716,8 @@ public final class Core implements AutoCloseable {
             Item it = items.get(i);
             sizes[i] = it.data().length - parseCiphertext(s, it.data(), it.aad()).overhead();
         }
-        byte[] nonce = newNonce();
         Cipheron.ReEncryptBatchRequest.Builder req = Cipheron.ReEncryptBatchRequest.newBuilder().setProfile(s.profile())
-                .setTenant(s.tenant()).setTenantKey(bs(s.blob())).setToTenantKey(bs(to)).setRequestNonce(bs(nonce));
+                .setTenant(s.tenant()).setTenantKey(bs(s.blob())).setToTenantKey(bs(to));
         byte[][] digests = new byte[items.size()][];
         for (int i = 0; i < items.size(); i++) {
             Item it = items.get(i);
@@ -1772,14 +1727,11 @@ public final class Core implements AutoCloseable {
                     to, it.aad(), it.toAad(), "", "");
         }
         byte[] reqDigest = io.github.nnicora.cipheron.internal.wire.Digests.batch(digests);
-        Cipheron.RequestAuth auth = auth(s.profile(), "reencrypt-batch", nonce, reqDigest);
-        if (auth != null) {
-            req.setAuth(auth);
-        }
-        Cipheron.ReEncryptBatchResponse resp = pick().call(Op.RE_ENCRYPT_BATCH, req.build(), call.requestId(),
-                call.deadline());
+        SendAuth a = new SendAuth(this, reqDigest, "reencrypt-batch", s.profile());
+        Cipheron.ReEncryptBatchResponse resp = pick().call(Op.RE_ENCRYPT_BATCH, a.placeholders(req.build()), a,
+                call.requestId(), call.deadline());
         List<Cipheron.ReEncryptBatchResult> res = resp.getResultsList();
-        verifyBatch(call, s, "reencrypt-batch", nonce, auth, reqDigest, resp.getResponseSignature().toByteArray(),
+        verifyBatch(call, s, "reencrypt-batch", a.nonce(), a.auth(), reqDigest, resp.getResponseSignature().toByteArray(),
                 res.size(), items.size(), i -> res.get(i).hasError()
                         ? io.github.nnicora.cipheron.internal.wire.Digests.batchError(res.get(i).getError().getCode(),
                                 res.get(i).getError().getReason(), res.get(i).getError().getMessage())
@@ -1893,9 +1845,8 @@ public final class Core implements AutoCloseable {
         ProfileKeys k = wrappedKeys(call, profile);
         Scope s = new Scope(profile, k, "", null, null, false);
         return afterStart(call, profile, () -> {
-            byte[] nonce = newNonce();
             Cipheron.RewrapTenantKeyBatchRequest.Builder req = Cipheron.RewrapTenantKeyBatchRequest.newBuilder()
-                    .setProfile(profile).setRequestNonce(bs(nonce));
+                    .setProfile(profile);
             byte[][] digests = new byte[keys.size()][];
             for (int i = 0; i < keys.size(); i++) {
                 KeyRef r = keys.get(i);
@@ -1904,14 +1855,11 @@ public final class Core implements AutoCloseable {
                 digests[i] = io.github.nnicora.cipheron.internal.wire.Digests.rewrapTenantKey(r.tenant(), r.blob());
             }
             byte[] reqDigest = io.github.nnicora.cipheron.internal.wire.Digests.batch(digests);
-            Cipheron.RequestAuth auth = auth(profile, "rewrap-tenant-key-batch", nonce, reqDigest);
-            if (auth != null) {
-                req.setAuth(auth);
-            }
-            Cipheron.RewrapTenantKeyBatchResponse resp = pick().call(Op.REWRAP_TENANT_KEY_BATCH, req.build(),
-                    call.requestId(), call.deadline());
+            SendAuth a = new SendAuth(this, reqDigest, "rewrap-tenant-key-batch", profile);
+            Cipheron.RewrapTenantKeyBatchResponse resp = pick().call(Op.REWRAP_TENANT_KEY_BATCH,
+                    a.placeholders(req.build()), a, call.requestId(), call.deadline());
             List<Cipheron.RewrapTenantKeyBatchResult> res = resp.getResultsList();
-            verifyBatch(call, s, "rewrap-tenant-key-batch", nonce, auth, reqDigest,
+            verifyBatch(call, s, "rewrap-tenant-key-batch", a.nonce(), a.auth(), reqDigest,
                     resp.getResponseSignature().toByteArray(), res.size(), keys.size(), i -> res.get(i).hasError()
                             ? io.github.nnicora.cipheron.internal.wire.Digests.batchError(
                                     res.get(i).getError().getCode(), res.get(i).getError().getReason(),
@@ -1972,27 +1920,20 @@ public final class Core implements AutoCloseable {
         return retryCall(call, fs.profile(), () -> {
             Ciphertexts.KeyId kid = parseCiphertext(fs, ciphertext, aad);
             int n = ciphertext.length - kid.overhead();
-            byte[] nonce = newNonce();
             byte[] reqDigest = io.github.nnicora.cipheron.internal.wire.Digests.reEncrypt(ciphertext, fs.tenant(),
                     fs.blob(), ts.blob(), aad, toAad, ts.profile(), ts.tenant());
-            Cipheron.RequestAuth auth = auth(fs.profile(), "reencrypt", nonce, reqDigest);
-            Cipheron.RequestAuth toAuth = auth(ts.profile(), "reencrypt", nonce, reqDigest);
+            SendAuth a = new SendAuth(this, reqDigest, "reencrypt", fs.profile(), ts.profile());
             Cipheron.ReEncryptRequest.Builder b = Cipheron.ReEncryptRequest.newBuilder().setProfile(fs.profile())
                     .setCiphertext(bs(ciphertext)).setTenant(fs.tenant()).setTenantKey(bs(fs.blob()))
-                    .setToTenantKey(bs(ts.blob())).setRequestNonce(bs(nonce)).setAssociatedData(bs(aad))
+                    .setToTenantKey(bs(ts.blob())).setAssociatedData(bs(aad))
                     .setToAssociatedData(bs(toAad)).setToProfile(ts.profile()).setToTenant(ts.tenant());
-            if (auth != null) {
-                b.setAuth(auth);
-            }
-            if (toAuth != null) {
-                b.setToAuth(toAuth);
-            }
-            Cipheron.ReEncryptResponse resp = pick().call(Op.RE_ENCRYPT, b.build(), call.requestId(), call.deadline());
+            Cipheron.ReEncryptResponse resp = pick().call(Op.RE_ENCRYPT, a.placeholders(b.build()), a,
+                    call.requestId(), call.deadline());
             byte[] ct = resp.getCiphertext().toByteArray();
             byte[] respDigest = io.github.nnicora.cipheron.internal.wire.Digests.ciphertextResponse(ct);
-            verifyResponse(call, fs.profile(), fs.k(), "reencrypt", nonce, auth, reqDigest, respDigest,
+            verifyResponse(call, fs.profile(), fs.k(), "reencrypt", a.nonce(), a.auth(), reqDigest, respDigest,
                     resp.getResponseSignature().toByteArray());
-            verifyResponse(call, ts.profile(), ts.k(), "reencrypt", nonce, auth, reqDigest, respDigest,
+            verifyResponse(call, ts.profile(), ts.k(), "reencrypt", a.nonce(), a.auth(), reqDigest, respDigest,
                     resp.getToResponseSignature().toByteArray());
             checkCiphertext(ts, ct, n, ts.h() == null ? null : ts.h().keyId(), len(toAad) > 0);
             return ct;

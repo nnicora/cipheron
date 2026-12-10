@@ -73,7 +73,9 @@ CipheronClient c = CipheronClient.builder("cipheron.payments.svc:8443")
         .build();
 ```
 
-A client is safe for concurrent use and connects on its first call; close it to release its connections.
+A client is safe for concurrent use and connects on its first call; close it to release its connections. Closing
+it wipes its copy of the request key and ends at once every call waiting out a retry's backoff or a
+`CIPHERON_STARTING` wait (`ClosedException`).
 
 ## What the library checks
 
@@ -88,11 +90,22 @@ language") lists:
   verified answers gave), bound to its request, its nonce and the request's signature;
 - every ciphertext's format and length, every tenant key blob against the call's profile and tenant, every batch
   answer item by item;
-- on the socket, that the process serving it runs as the expected uid (read with the JDK's `SO_PEERCRED` on the
-  connection itself, before a byte is written); on the network, the server certificate against the configured CAs
-  only, never the system's roots.
+- on the socket, that the process serving it runs as the expected uid, compared as a number (read with the JDK's
+  `SO_PEERCRED` on the connection itself, before a byte is written; a server that hung up before its credentials were
+  read is not taken for another uid); on the network, the server certificate against the configured CAs only, never
+  the system's roots, and by its host name or SPIFFE id — a leaf the same CA issued to another server is refused;
+- the files it trusts (the request key, the pins directory): owned by root or this process's uid (a number: a uid with
+  no passwd entry, as OpenShift assigns, has no user name), with every directory above them, as written and as
+  resolved, writable by no one else unless sticky.
 
-Requests are sealed to the profile's HPKE key (bound to the request key) and signed by the request key.
+An identity refusal belongs to the connection attempt that met it: a call that waits on a connection whose every
+address refused the server fails at once with `ServerIdentityException` instead of at its deadline, while the pool's
+other connections, and an address that serves, are not touched; an answer cipheron gave (its `ErrorInfo`) is never
+relabelled.
+
+Requests are sealed to the profile's HPKE key (bound to the request key) and signed by the request key when they are
+sent — after any wait for a connection, and again for each attempt — so a call that waited longer than cipheron's
+clock skew is not refused for it.
 
 ## Options
 
@@ -107,7 +120,7 @@ Requests are sealed to the profile's HPKE key (bound to the request key) and sig
 | `writerVersionPin(profile, versions…)` | pins the master versions new data may be made under (at most 8) |
 | `tenantFingerprint(profile, tenant, fp)` | pins a wrapped tenant's key |
 | `requiredPins()` | refuses a profile with no pin instead of trusting it on first use |
-| `pinsDir(dir)`, `pinsReloadInterval(d)` | reads pins from `<profile>.fingerprint` / `<profile>.contextDigest` files, re-read every 10 s unless told otherwise |
+| `pinsDir(dir)`, `pinsReloadInterval(d)` | reads pins from `<profile>.fingerprint` / `<profile>.contextDigest` files, re-read every 10 s unless told otherwise. The re-read fails closed: an update that does not read whole is not applied, a profile's fingerprint never changes, a profile whose file disappears keeps its pins; the observer is told `pins_reload_failed` (profile `""` for an update not applied, the profile for one kept), once each |
 | `environment()` | the sidecar's `CIPHERON_*` variables; production unless `CIPHERON_ENVIRONMENT=development` |
 | `transport(Transport.HTTP)` | the JSON API over HTTP/1.1 instead of gRPC |
 | `retry(policy)` | retries refusals that say "later"; never CreateTenantKey or the rewrap calls |
@@ -143,7 +156,7 @@ Every failure is a `CipheronException` (unchecked); act on its class, never on i
 | exception | meaning |
 | --- | --- |
 | `ServerIdentityException` (`ServerKeyChangedException`, `PinRequiredException`) | not the profile's cipheron: a pin that does not match, an answer that does not verify, a socket served by another uid, a server certificate that does not check, a server chain (its leaf, an intermediate or the root it verifies through) holding an RSA key below 2048 bits (`TLS handshake refused (rsa_modulus_too_small)`) |
-| `PermissionDeniedException` | cipheron refused the caller; it names no cause, on purpose |
+| `PermissionDeniedException` | cipheron refused the caller; it names no cause, on purpose. On the socket a caller no profile lists is answered so on every request, before it is read — the call fails at once, not at its deadline; cipheron answers so on a few such connections at once (8), each for a few seconds, and closes one beyond them at accept, unanswered: a call on it waits for a connection, as when cipheron is restarting |
 | `CertificateRefusedException` (a `PermissionDeniedException`) | on the network, cipheron refused this client's **certificate** in the TLS handshake (an identity no profile lists or outside its trust bundle's scope, a chain that does not verify), told by an authenticated TLS 1.3 alert: the calls on that connection fail at once instead of waiting for their deadlines; it does not stick, the next call tries a new connection |
 | `UnavailableException`, `DeadlineExceededException` naming `TLS handshake refused (tls_version_below_1_3)` or `(no_hybrid_key_exchange)` | on the network, the server offers no TLS 1.3, or no X25519MLKEM768 key exchange: this client offers TLS 1.3 with X25519MLKEM768 only, checks the negotiated key exchange after every handshake, and never falls back. Over the JSON API the call fails at once (`UnavailableException`); over gRPC it waits, as for a server not up, and the failure at its deadline names the last refusal, as the Go library does |
 | `InvalidInputException` (`TenantKeyException`, `AssociatedDataException`, `SegmentedException`, `KeyStatementException`, `JsonFieldException`, `InvalidKeyListException`) | the input is not one cipheron accepts |
