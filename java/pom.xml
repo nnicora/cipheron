@@ -51,7 +51,7 @@
     -->
     <bouncycastle.version>1.87</bouncycastle.version>
 
-    <protobuf-maven-plugin.version>5.1.12</protobuf-maven-plugin.version>
+    <protobuf-maven-plugin.version>5.1.13</protobuf-maven-plugin.version>
 
     <maven-clean-plugin.version>3.5.0</maven-clean-plugin.version>
     <maven-compiler-plugin.version>3.16.0</maven-compiler-plugin.version>
@@ -110,7 +110,7 @@
       <dependency>
         <groupId>com.google.errorprone</groupId>
         <artifactId>error_prone_annotations</artifactId>
-        <version>2.51.0</version>
+        <version>2.53.0</version>
       </dependency>
     </dependencies>
   </dependencyManagement>
