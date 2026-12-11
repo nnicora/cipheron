@@ -15,3 +15,14 @@ vectors and frozen fixtures, the gRPC API definition, and the test server.
 - The Java client library (`java/`, Java 21, Maven; built from source, not yet published): every operation, over the
   socket and mutual TLS, gRPC and the JSON API, with the Go library's checks; held to the conformance vectors
   (`make java-conformance`) and tested against `cipherontest` (`make java-test`). No protocol change.
+- `transport.OpenRequestPayload` is removed (breaking for a caller of it): a request payload is opened in two steps,
+  `transport.NewRequestRecipients` inside the window in which the HPKE private key may be read and
+  `RequestRecipients.Open` after it, so the key is readable for the key schedule only. `cipherontest` opens Encrypt's,
+  EncryptBatch's and Sign's payloads so, as cipheron does. No protocol change.
+- The Java client reads its TLS files (client certificate, private key, CA bundle) through the checked reader Go's
+  client reads them through (`secpath.ReadFile`), with Go's kinds, bounds and refusal text: an absolute path, resolved
+  one link at a time, every directory on the way owned by root or this user and writable by no one else unless sticky;
+  the certificate and the CA file writable by their owner only (at most 1 MiB), the key readable by no one else (at
+  most 64 KiB). The request key file and the pins follow the same rules: a private file readable by its group (`0440`,
+  `0640`) is accepted, as Go accepts it, and the request key file is bounded at 16 KiB, as Go bounds it. No protocol
+  change.

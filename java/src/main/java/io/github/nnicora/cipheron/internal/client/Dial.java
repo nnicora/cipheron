@@ -19,7 +19,6 @@ import io.github.nnicora.cipheron.UnavailableException;
 import io.github.nnicora.cipheron.UnsupportedException;
 import io.github.nnicora.cipheron.internal.wire.Refusals;
 
-import java.nio.file.Files;
 import java.security.GeneralSecurityException;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
@@ -38,8 +37,8 @@ public final class Dial {
         Tls.ServerTrust trust = null;
         if (!plan.endpoint().isSocket()) {
             try {
-                keys = new Tls.FileKeyManager(plan.certFile(), plan.keyFile());
-                List<X509Certificate> cas = Pem.certificates(Files.readAllBytes(plan.caFile()));
+                // In Go's order (tlsfiles.go): the CA file, then the client's pair.
+                List<X509Certificate> cas = Tls.caFile(plan.caFile());
                 try {
                     // The RSA floor: every chain through an RSA CA below 2048 bits would be refused at the
                     // handshake, so the bundle is refused here, by name ({@code tlsfiles.go}).
@@ -47,6 +46,7 @@ public final class Dial {
                 } catch (CertificateException e) {
                     throw new GeneralSecurityException("cipheron CA file " + plan.caFile() + ": " + e.getMessage(), e);
                 }
+                keys = new Tls.FileKeyManager(plan.certFile(), plan.keyFile());
                 trust = new Tls.ServerTrust(cas, plan.serverSpiffeId());
             } catch (GeneralSecurityException | java.io.IOException e) {
                 throw new IllegalArgumentException("cipheron: TLS files: " + e.getMessage(), e);

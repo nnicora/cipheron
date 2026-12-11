@@ -112,9 +112,9 @@ clock skew is not refused for it.
 | builder method | what it does |
 | --- | --- |
 | `serverUid(uid)` / `anyServer()` | the socket's server check (one of the two is required on a socket) |
-| `tlsFiles(cert, key, ca)` | the network's mutual TLS; the client pair is re-read on every handshake; an RSA client key, an RSA certificate of the client's chain (its leaf or an intermediate), or an RSA CA in the CA file, below 2048 bits is refused by name (NIST SP 800-131A; the minimum is 2048), and a renewal to one keeps the last good pair; EC and Ed25519 keys are read as they are |
+| `tlsFiles(cert, key, ca)` | the network's mutual TLS; the client pair is re-read on every handshake; an RSA client key, an RSA certificate of the client's chain (its leaf or an intermediate), or an RSA CA in the CA file, below 2048 bits is refused by name (NIST SP 800-131A; the minimum is 2048), and a renewal to one keeps the last good pair; EC and Ed25519 keys are read as they are. Each file through Go's checked reader: an absolute path, owned by root or this user, in a directory chain no one else can write (sticky accepted), the certificate and CA file not writable by others (at most 1 MiB), the key readable by no one else (`0400`, `0440`, `0600`, `0640`) with one hard link (at most 64 KiB) |
 | `serverSpiffeId(id)` | checks the server by its SPIFFE id instead of its host name |
-| `requestKeyFile(path)` / `requestKey(key)` | the Ed25519 request key (required on the network); the file must be private (`chmod 600`) |
+| `requestKeyFile(path)` / `requestKey(key)` | the Ed25519 request key (required on the network); the file through the same checked reader as the TLS key: readable by no one else (`0400`, `0440`, `0600`, `0640`), at most 16 KiB |
 | `profileFingerprint(profile, fp)` | pins a profile's identity |
 | `contextDigestPin(profile, digests…)` | pins the key contexts a profile's answers may come from (at most 8) |
 | `writerVersionPin(profile, versions…)` | pins the master versions new data may be made under (at most 8) |

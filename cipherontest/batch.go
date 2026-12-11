@@ -162,8 +162,7 @@ func (s *Server) EncryptBatch(_ context.Context, r *cipheronv1.EncryptBatchReque
 			out.Results, rd[i] = append(out.Results, &cipheronv1.EncryptBatchResult{Error: e}), d
 			continue
 		}
-		pt, err := transport.OpenRequestPayload(s.formats, k.hpke, profile, transport.OpEncrypt, tenant, key, it.GetEnc(),
-			it.GetSealedPlaintext())
+		pt, err := s.openRequest(k, profile, transport.OpEncrypt, tenant, key, it.GetEnc(), it.GetSealedPlaintext())
 		if err != nil {
 			e, d := itemError(status.Error(codes.InvalidArgument, "the sealed plaintext could not be opened"))
 			out.Results, rd[i] = append(out.Results, &cipheronv1.EncryptBatchResult{Error: e}), d

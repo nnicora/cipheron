@@ -5,7 +5,9 @@ import io.github.nnicora.cipheron.internal.wire.Grammar;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -108,7 +110,7 @@ public final class PinsDir {
             }
             String content;
             try {
-                content = new String(SafeFiles.readPublic(from.resolve(name),
+                content = new String(SafeFiles.readPublic(from.resolve(name), "cipheron pin",
                         fp ? MAX_PIN_FILE_BYTES : MAX_CONTEXT_PIN_FILE_BYTES), StandardCharsets.UTF_8).strip();
             } catch (IOException e) {
                 errs.add(e.getMessage());
@@ -149,7 +151,8 @@ public final class PinsDir {
     }
 
     /**
-     * Checked reads of the files a client trusts ({@code internal/secpath}): only root and this process's user can
+     * Checked reads of the files a client trusts, Go's {@code internal/secpath} ({@code ReadFile}, {@code
+     * CheckDirectory}) with its file kinds, rules and refusals, word for word: only root and this process's user can
      * replace them. A file is only as safe as every directory on its way from the root — whoever can write ANY
      * directory on that path can rename the next component away and put their own in its place — so every directory
      * from "/" down is owned by root or this process's user (compared by uid, never by user name: deep revision
@@ -162,6 +165,10 @@ public final class PinsDir {
         /** The most symbolic links a resolution follows (Linux MAXSYMLINKS). */
         static final int MAX_LINKS = 40;
         private static final int STICKY = 01000;
+        /** Every refusal opens with it ({@code secpath.ErrUnsafe}). */
+        private static final String UNSAFE = "unsafe path: ";
+        /** A file larger than its bound is refused with it ({@code secpath.ErrTooLarge}). */
+        private static final String TOO_LARGE = "file too large: ";
 
         private SafeFiles() {}
 
@@ -188,90 +195,128 @@ public final class PinsDir {
         /**
          * Checks {@code dir} and every directory above it, as written and as resolved, and the directory holding each
          * symbolic link the resolution follows (with every directory above it). With {@code strictLeaf}, {@code dir}
-         * itself must not be writable by its group or others even when sticky, and must not be a symbolic link.
+         * itself must not be writable by its group or others even when sticky, and must not be a symbolic link
+         * ({@code secpath.CheckDirectory}).
          */
         static void checkDirectory(Path dir, boolean strictLeaf) throws IOException {
             if (!dir.isAbsolute()) {
-                throw new IOException(dir + " is not an absolute path");
+                throw new IOException(UNSAFE + dir + " is not an absolute path");
             }
             dir = dir.normalize();
             walk(dir, strictLeaf);
-            Resolved r = resolveLinks(dir);
+            Resolved r;
+            try {
+                r = resolveLinks(dir);
+            } catch (IOException e) {
+                throw new IOException(UNSAFE + e.getMessage(), e);
+            }
             walkHolders(r.holders);
             if (!r.path.equals(dir)) {
                 walk(r.path, strictLeaf);
             }
         }
 
-        /** A regular file anyone may read but only its owner write, at most {@code max} bytes. */
-        public static byte[] readPublic(Path file, int max) throws IOException {
-            return read(file, false, max);
+        /**
+         * A file anyone may read but only its owner change — a certificate chain, a CA bundle, a pin: no group-write
+         * and no other-write ({@code secpath.Public}). {@code what} names it in every refusal ("cipheron CA file").
+         */
+        public static byte[] readPublic(Path file, String what, int max) throws IOException {
+            return read(file, what, false, max);
         }
 
         /**
-         * A private file (a key): a regular file of this user or root with one hard link, readable by no one else, at
-         * most {@code max} bytes. The caller wipes the bytes.
+         * A secret — a TLS private key, a request key: no group-write and no bit for others, 0400, 0440, 0600 or 0640,
+         * with one hard link ({@code secpath.Private}). {@code what} names it in every refusal. The caller wipes the
+         * bytes.
          */
-        public static byte[] readPrivate(Path file, int max) throws IOException {
-            return read(file, true, max);
+        public static byte[] readPrivate(Path file, String what, int max) throws IOException {
+            return read(file, what, true, max);
         }
 
         /**
-         * Reads {@code file} once its path is checked (the directory it is written in, each holder of a link on its
-         * way, the directory it resolves into, each with every directory above it) and the resolved file is: a
-         * regular file (never a link), owned by root or this user, with the bits its kind allows, one hard link when
-         * it is private or its directory is shared. At most {@code max} bytes are read — never more, whatever size the
-         * file reported — and a file replaced while it was read is refused.
+         * Reads {@code file} ({@code secpath.ReadFile}) once its path is checked — absolute; resolved one link at a
+         * time; the directory it is written in, each holder of a link on its way and the directory it resolves into,
+         * each with every directory above it ({@link #checkDirectory}, a sticky directory accepted) — and the resolved
+         * file is: a regular file (never a link), owned by root or this user, with the bits its kind allows, one hard
+         * link when it is private or its directory is shared. At most {@code max} bytes are read — never more,
+         * whatever size the file reported — and a file replaced while it was read is refused.
          */
-        private static byte[] read(Path file, boolean secret, int max) throws IOException {
+        private static byte[] read(Path file, String what, boolean secret, int max) throws IOException {
             if (!file.isAbsolute()) {
-                throw new IOException(file + ": the path must be absolute");
+                throw new IOException(UNSAFE + what + " \"" + file + "\": the path must be absolute");
             }
-            Path written = file.normalize();
-            Resolved r = resolveLinks(written);
+            Resolved r;
+            try {
+                r = resolveLinks(file);
+            } catch (IOException e) {
+                throw new IOException(what + ": " + e.getMessage(), e);
+            }
             Path resolved = r.path;
             Path parent = resolved.getParent();
-            if (written.getParent() != null && !written.getParent().equals(parent)) {
-                checkDirectory(written.getParent(), false);
+            boolean shared;
+            try {
+                // The directory the path is written in decides who can re-point a link at its end (a Kubernetes
+                // volume's key -> ..data/key); the directory holding every other link met on the way decides who can
+                // re-point that link; the resolved file's directory decides who can replace the file.
+                Path written = file.normalize().getParent();
+                if (written != null && !written.equals(parent)) {
+                    checkDirectory(written, false);
+                }
+                walkHolders(r.holders);
+                checkDirectory(parent, false);
+                shared = (mode(lstat(parent, true)) & 022) != 0;
+            } catch (IOException e) {
+                throw new IOException(what + " " + file + ": " + e.getMessage(), e);
             }
-            walkHolders(r.holders);
-            checkDirectory(parent, false);
-            boolean shared = (mode(unix(parent)) & 022) != 0;
-            Map<String, Object> a = unix(resolved);
+            Map<String, Object> a = leaf(resolved, what);
             if (Boolean.TRUE.equals(a.get("isSymbolicLink"))) {
-                throw new IOException(file + " resolves to a symbolic link");
+                throw new IOException(UNSAFE + what + " " + file + " resolves to a symbolic link");
             }
             if (!Boolean.TRUE.equals(a.get("isRegularFile"))) {
-                throw new IOException(file + " is not a regular file");
+                throw new IOException(UNSAFE + what + " " + file + " is not a regular file");
             }
             String why = ownerRefused(uid(a));
             if (why != null) {
-                throw new IOException(file + " is " + why);
+                throw new IOException(UNSAFE + what + " " + file + " is " + why);
             }
-            if ((secret || shared) && ((Number) a.get("nlink")).longValue() > 1) {
-                throw new IOException(file + " has " + a.get("nlink") + " hard links: it must have one, because it is a "
-                        + "private file or its directory is writable by its group or by others");
+            long nlink = ((Number) a.get("nlink")).longValue();
+            if ((secret || shared) && nlink > 1) {
+                throw new IOException(UNSAFE + what + " " + file + " has " + nlink + " hard links: it must have one, "
+                        + "because it is a private file or its directory is writable by its group or by others");
             }
             int perm = mode(a) & 0777;
-            if (secret && (perm & 077) != 0) {
-                throw new IOException(file + " can be read or written by others than its owner (chmod 600)");
+            if (secret && (perm & 027) != 0) {
+                throw new IOException(UNSAFE + what + " " + file + " has mode " + modeString(perm) + ": it must not be "
+                        + "writable by its group nor readable or writable by others (0400, 0440, 0600 or 0640)");
             }
             if (!secret && (perm & 022) != 0) {
-                throw new IOException(file + " can be written by others than its owner");
+                throw new IOException(UNSAFE + what + " " + file + " has mode " + modeString(perm) + ": it must not be "
+                        + "writable by its group or by others (0444, 0644 or stricter)");
             }
             byte[] b;
             try (InputStream in = Files.newInputStream(resolved, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
                 b = in.readNBytes(max + 1);
+            } catch (IOException e) {
+                throw new IOException(what + ": " + e.getMessage(), e);
             }
             if (b.length > max) {
                 Arrays.fill(b, (byte) 0);
-                throw new IOException(file + " is larger than " + max + " bytes");
+                throw new IOException(TOO_LARGE + what + " " + file + " is larger than " + max + " bytes");
             }
-            if (!Objects.equals(a.get("fileKey"), unix(resolved).get("fileKey"))) {
+            if (!Objects.equals(a.get("fileKey"), leaf(resolved, what).get("fileKey"))) {
                 Arrays.fill(b, (byte) 0);
-                throw new IOException(file + " was replaced while it was read");
+                throw new IOException(UNSAFE + what + " " + file + " was replaced while it was read");
             }
             return b;
+        }
+
+        /** The resolved file's attributes; a failure names the file's kind first, as Go's open of it does. */
+        private static Map<String, Object> leaf(Path resolved, String what) throws IOException {
+            try {
+                return lstat(resolved, false);
+            } catch (IOException e) {
+                throw new IOException(what + ": " + e.getMessage(), e);
+            }
         }
 
         /** {@code dir}'s every prefix ("/", "/a", "/a/b" ... dir), each checked; the last as the leaf. */
@@ -296,32 +341,33 @@ public final class PinsDir {
         }
 
         private static void checkOne(Path p, boolean leaf, boolean strictLeaf) throws IOException {
-            Map<String, Object> a = unix(p);
+            Map<String, Object> a = lstat(p, true);
             if (Boolean.TRUE.equals(a.get("isSymbolicLink"))) {
                 if (leaf && strictLeaf) {
-                    throw new IOException(p + " is a symbolic link");
+                    throw new IOException(UNSAFE + p + " is a symbolic link");
                 }
                 return; // who can replace it is decided by the directory holding it; where it leads, on the resolution
             }
             if (!Boolean.TRUE.equals(a.get("isDirectory"))) {
-                throw new IOException(p + " is not a directory");
+                throw new IOException(UNSAFE + p + " is not a directory");
             }
             String why = ownerRefused(uid(a));
             if (why != null) {
-                throw new IOException(p + " is " + why);
+                throw new IOException(UNSAFE + p + " is " + why);
             }
             int mode = mode(a);
             if ((mode & 022) == 0) {
                 return;
             }
-            String perm = String.format("%04o", mode & 07777);
+            String perm = modeString(mode & 0777);
             if (leaf && strictLeaf) {
-                throw new IOException(p + " is writable by its group or by others (mode " + perm + "); make it 0755 or "
-                        + "stricter");
+                throw new IOException(UNSAFE + p + " is writable by its group or by others (mode " + perm + "); make it "
+                        + "0755 or stricter");
             }
             if ((mode & STICKY) == 0) {
-                throw new IOException(p + " is writable by its group or by others (mode " + perm + ") without the "
-                        + "sticky bit: anyone who can write it can rename what is below it and put their own in its place");
+                throw new IOException(UNSAFE + p + " is writable by its group or by others (mode " + perm + ") without "
+                        + "the sticky bit: anyone who can write it can rename what is below it and put their own in its "
+                        + "place");
             }
         }
 
@@ -330,7 +376,7 @@ public final class PinsDir {
         /**
          * Resolves the absolute path {@code p} as the kernel does, one component at a time, and returns it with every
          * directory (resolved, once each) holding a symbolic link the resolution followed. More than
-         * {@link #MAX_LINKS} links (a loop included) is refused.
+         * {@link #MAX_LINKS} links (a loop included) is refused, as the kernel refuses it (ELOOP).
          */
         private static Resolved resolveLinks(Path p) throws IOException {
             Path cur = p.getRoot();
@@ -350,23 +396,25 @@ public final class PinsDir {
                     continue;
                 }
                 Path next = cur.resolve(comp);
-                Map<String, Object> a = unix(next);
+                Map<String, Object> a = lstat(next, false);
                 if (!Boolean.TRUE.equals(a.get("isSymbolicLink"))) {
                     cur = next;
                     continue;
                 }
                 if (++links > MAX_LINKS) {
-                    throw new IOException(p + ": more than " + MAX_LINKS + " symbolic links on the way");
+                    throw new IOException("resolve " + p + ": too many levels of symbolic links");
                 }
                 long owner = uid(a);
-                if ((mode(unix(cur)) & 022) != 0 && ownerRefused(owner) != null) {
-                    throw new IOException("the symbolic link " + next + " is owned by uid " + owner + ", neither root "
-                            + "nor this process's uid " + selfUid() + ", and " + cur + ", which holds it, is writable by "
-                            + "its group or by others: anyone who can write there can plant a link of their own");
+                int holderMode = mode(lstat(cur, true));
+                if ((holderMode & 022) != 0 && ownerRefused(owner) != null) {
+                    throw new IOException(UNSAFE + "the symbolic link " + next + " is owned by uid " + owner + ", neither "
+                            + "root nor this process's uid " + selfUid() + ", and " + cur + ", which holds it, is "
+                            + "writable by its group or by others (mode " + modeString(holderMode & 0777) + "): anyone "
+                            + "who can write there can plant a link of their own");
                 }
                 Path target = Files.readSymbolicLink(next);
                 if (target.toString().isEmpty()) {
-                    throw new NoSuchFileException(next.toString());
+                    throw new IOException("readlink " + next + ": no such file or directory");
                 }
                 if (!holders.contains(cur)) {
                     holders.add(cur);
@@ -383,12 +431,32 @@ public final class PinsDir {
             return new Resolved(cur, holders);
         }
 
-        private static Map<String, Object> unix(Path p) throws IOException {
+        /**
+         * {@code p}'s attributes, the link itself when it is one (Go's {@code os.Lstat}); a failure as Go words it
+         * ("lstat /a: no such file or directory"), after {@link #UNSAFE} where Go's {@code checkOne} puts it.
+         */
+        private static Map<String, Object> lstat(Path p, boolean unsafe) throws IOException {
             try {
                 return Files.readAttributes(p, "unix:*", LinkOption.NOFOLLOW_LINKS);
             } catch (UnsupportedOperationException | IllegalArgumentException e) {
                 throw new IOException(p + ": the file system has no POSIX owners and permissions to check", e);
+            } catch (NoSuchFileException e) {
+                throw new IOException((unsafe ? UNSAFE : "") + "lstat " + p + ": no such file or directory", e);
+            } catch (AccessDeniedException e) {
+                throw new IOException((unsafe ? UNSAFE : "") + "lstat " + p + ": permission denied", e);
+            } catch (FileSystemException e) {
+                throw new IOException((unsafe ? UNSAFE : "") + "lstat " + p + ": " + e.getReason(), e);
             }
+        }
+
+        /** The permission bits as Go prints an {@code fs.FileMode} holding only them: "-rwxr-x---". */
+        static String modeString(int perm) {
+            StringBuilder b = new StringBuilder("-");
+            String rwx = "rwxrwxrwx";
+            for (int i = 0; i < 9; i++) {
+                b.append((perm & (1 << (8 - i))) != 0 ? rwx.charAt(i) : '-');
+            }
+            return b.toString();
         }
 
         private static long uid(Map<String, Object> a) {

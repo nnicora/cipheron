@@ -1,7 +1,6 @@
 package io.github.nnicora.cipheron.internal.client;
 
 import java.net.Socket;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
@@ -31,9 +30,27 @@ import javax.net.ssl.X509ExtendedTrustManager;
  * ({@code internal/client/options.go}, {@code tlsfiles.go}).
  */
 final class Tls {
+    /** The most bytes a certificate chain or CA bundle file holds ({@code tlsfiles.go}: maxPEMFileBytes). */
+    static final int MAX_PEM_FILE_BYTES = 1 << 20;
+    /** The most bytes a private key file holds ({@code tlsfiles.go}: maxPrivateKeyFileBytes). */
+    static final int MAX_PRIVATE_KEY_FILE_BYTES = 64 << 10;
+
     private Tls() {}
 
-    /** The client's certificate and key, from PEM files re-read on every handshake (a rotated pair is picked up). */
+    /**
+     * The CA bundle the server's certificate must verify against, read once through the checked reader as Go's
+     * {@code TLSFromFiles} reads it: a public file ({@link PinsDir.SafeFiles#readPublic}). Whoever could replace it
+     * could add a CA of their own and stand in for cipheron.
+     */
+    static List<X509Certificate> caFile(Path caFile) throws java.io.IOException, GeneralSecurityException {
+        return Pem.certificates(PinsDir.SafeFiles.readPublic(caFile, "cipheron CA file", MAX_PEM_FILE_BYTES));
+    }
+
+    /**
+     * The client's certificate and key, from PEM files re-read on every handshake (a rotated pair is picked up), each
+     * read through the checked reader as Go's {@code keyPairFiles} reads it: the chain a public file, the key a private
+     * one (owned by root or this user, readable by no one else: 0400, 0440, 0600, 0640), its bytes wiped once parsed.
+     */
     static final class FileKeyManager extends X509ExtendedKeyManager {
         private static final String ALIAS = "cipheron";
         private final Path certFile;
@@ -50,15 +67,23 @@ final class Tls {
 
         private void load() throws GeneralSecurityException {
             try {
-                List<X509Certificate> c = Pem.certificates(Files.readAllBytes(certFile));
+                List<X509Certificate> c = Pem.certificates(PinsDir.SafeFiles.readPublic(certFile,
+                        "cipheron client certificate", MAX_PEM_FILE_BYTES));
                 RsaFloor.checkOwn(certFile, c);
-                PrivateKey k = Pem.privateKey(Files.readAllBytes(keyFile));
+                byte[] pem = PinsDir.SafeFiles.readPrivate(keyFile, "cipheron client private key",
+                        MAX_PRIVATE_KEY_FILE_BYTES);
+                PrivateKey k;
+                try {
+                    k = Pem.privateKey(pem);
+                } finally {
+                    java.util.Arrays.fill(pem, (byte) 0);
+                }
                 synchronized (mu) {
                     chain = c.toArray(new X509Certificate[0]);
                     key = k;
                 }
             } catch (java.io.IOException e) {
-                throw new GeneralSecurityException("cipheron: reading the client certificate: " + e.getMessage(), e);
+                throw new GeneralSecurityException(e.getMessage(), e);
             }
         }
 

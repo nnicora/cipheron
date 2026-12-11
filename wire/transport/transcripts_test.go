@@ -276,11 +276,12 @@ func TestRequestSealInfoBindsTheRequester(t *testing.T) {
 	}
 }
 
-// TestRequestRecipientsOpenWhatOpenRequestPayloadOpens (deep revision 2026-12-10, KC-1): the recipients set up from
-// the private key open, once the key is gone, exactly the payloads OpenRequestPayload opens — the requester's own,
-// under its seal info — and refuse with ErrOpen what it refuses: another requester's, another operation's, a payload
-// changed on the way, a malformed encapsulated key, no key.
-func TestRequestRecipientsOpenWhatOpenRequestPayloadOpens(t *testing.T) {
+// TestRequestRecipientsOpenTheRequestersOwnPayload (deep revision 2026-12-10, KC-1): the recipients set up from the
+// private key open, once the key is gone, exactly the payloads a one-shot open under the payload's seal info opens
+// (Open of RequestSealInfo: the reference, built here from the primitives) — the requester's own — and refuse with
+// ErrOpen what it refuses: another requester's, another operation's, tenant's or profile's, a payload changed on the
+// way, a malformed encapsulated key, no requester key, no private key.
+func TestRequestRecipientsOpenTheRequestersOwnPayload(t *testing.T) {
 	server, err := KEM().GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -295,33 +296,35 @@ func TestRequestRecipientsOpenWhatOpenRequestPayloadOpens(t *testing.T) {
 	changed := bytes.Clone(sealed)
 	changed[0] ^= 1
 	for name, c := range map[string]struct {
-		requester ed25519.PublicKey
-		op        Operation
-		enc       []byte
-		sealed    []byte
-		ok        bool
+		profile, tenant string
+		requester       ed25519.PublicKey
+		op              Operation
+		enc, sealed     []byte
+		ok              bool
 	}{
-		"the requester's own":   {a, OpEncrypt, enc, sealed, true},
-		"another requester":     {b, OpEncrypt, enc, sealed, false},
-		"another operation":     {a, OpSign, enc, sealed, false},
-		"a changed payload":     {a, OpEncrypt, enc, changed, false},
-		"a short encapsulation": {a, OpEncrypt, enc[1:], sealed, false},
-		"no requester key":      {nil, OpEncrypt, enc, sealed, false},
+		"the requester's own":   {"docs", "t_1", a, OpEncrypt, enc, sealed, true},
+		"another requester":     {"docs", "t_1", b, OpEncrypt, enc, sealed, false},
+		"another operation":     {"docs", "t_1", a, OpSign, enc, sealed, false},
+		"another tenant":        {"docs", "t_2", a, OpEncrypt, enc, sealed, false},
+		"another profile":       {"other", "t_1", a, OpEncrypt, enc, sealed, false},
+		"a changed payload":     {"docs", "t_1", a, OpEncrypt, enc, changed, false},
+		"a short encapsulation": {"docs", "t_1", a, OpEncrypt, enc[1:], sealed, false},
+		"no requester key":      {"docs", "t_1", nil, OpEncrypt, enc, sealed, false},
 	} {
-		want, wantErr := OpenRequestPayload(p, server, "docs", c.op, "t_1", c.requester, c.enc, c.sealed)
+		want, wantErr := Open(server, RequestSealInfo(p, c.profile, c.op, c.tenant, c.requester), c.enc, c.sealed)
 		var got []byte
-		r, gotErr := NewRequestRecipients(p, server, "docs", c.op, "t_1", c.requester, c.enc)
+		r, gotErr := NewRequestRecipients(p, server, c.profile, c.op, c.tenant, c.requester, c.enc)
 		if gotErr == nil {
 			got, gotErr = r.Open(c.sealed)
 		}
 		if c.ok {
 			if wantErr != nil || gotErr != nil || string(want) != "payload" || string(got) != "payload" {
-				t.Errorf("%s: OpenRequestPayload %q %v, recipients %q %v", name, want, wantErr, got, gotErr)
+				t.Errorf("%s: reference %q %v, recipients %q %v", name, want, wantErr, got, gotErr)
 			}
 			continue
 		}
-		if !errors.Is(wantErr, ErrOpen) || !errors.Is(gotErr, ErrOpen) {
-			t.Errorf("%s: OpenRequestPayload %v, recipients %v; want ErrOpen from both", name, wantErr, gotErr)
+		if !errors.Is(wantErr, ErrOpen) || !errors.Is(gotErr, ErrOpen) || got != nil {
+			t.Errorf("%s: reference %v, recipients %q %v; want ErrOpen from both", name, wantErr, got, gotErr)
 		}
 	}
 	if _, err := NewRequestRecipients(p, nil, "docs", OpEncrypt, "t_1", a, enc); !errors.Is(err, ErrOpen) {

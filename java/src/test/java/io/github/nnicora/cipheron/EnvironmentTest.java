@@ -119,7 +119,8 @@ class EnvironmentTest {
         Files.setPosixFilePermissions(key, PosixFilePermissions.fromString("rw-r--r--"));
         IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
                 () -> CipheronClient.builder(fake.socket()).serverUid(fake.uid()).requestKeyFile(key).build());
-        assertTrue(e.getMessage().contains("chmod 600"), e.getMessage());
+        assertTrue(e.getMessage().contains("cipheron request key " + key + " has mode -rw-r--r--: it must not be "
+                + "writable by its group nor readable or writable by others (0400, 0440, 0600 or 0640)"), e.getMessage());
         Files.setPosixFilePermissions(key, PosixFilePermissions.fromString("rw-------"));
         CipheronClient.builder(fake.socket()).serverUid(fake.uid()).requestKeyFile(key).build().close();
     }

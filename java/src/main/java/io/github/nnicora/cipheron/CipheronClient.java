@@ -377,6 +377,8 @@ public final class CipheronClient implements AutoCloseable {
      * context digests and writer versions, which join.
      */
     public static final class Builder {
+        /** The most bytes a request key file holds ({@code options.go}: maxRequestKeyFileBytes). */
+        private static final int MAX_REQUEST_KEY_FILE_BYTES = 16 << 10;
         private final String address;
         private final List<String> errors = new ArrayList<>();
         private Long serverUid;
@@ -432,7 +434,11 @@ public final class CipheronClient implements AutoCloseable {
 
         /**
          * The network's mutual TLS: this client's certificate and key (PEM, re-read on every handshake) and the CAs
-         * the server is checked against (never the system's roots). TLS 1.3.
+         * the server is checked against (never the system's roots). TLS 1.3. Each file is read through the checked
+         * reader, as Go's {@code WithTLSFiles} reads it: an absolute path, owned by root or this process's user, in a
+         * directory chain no one else can write (a sticky directory accepted; a link is followed, the directory
+         * holding it checked), the certificate and the CA file writable by their owner only (at most 1 MiB), the key
+         * readable by no one else (0400, 0440, 0600, 0640) with one hard link (at most 64 KiB).
          */
         public Builder tlsFiles(Path cert, Path key, Path ca) {
             certFile = cert;
@@ -447,10 +453,17 @@ public final class CipheronClient implements AutoCloseable {
             return this;
         }
 
-        /** The request key, from a PEM PKCS #8 Ed25519 private key file: it signs every request but PublicKey. */
+        /**
+         * The request key, from a PEM PKCS #8 Ed25519 private key file: it signs every request but PublicKey. The file
+         * is read through the checked reader, as Go's {@code WithRequestKeyFile} reads it: an absolute path, at most
+         * 16 KiB, owned by root or this process's user, readable by no one else (0400, 0440, 0600, 0640), with one
+         * hard link, in a directory chain no one else can write (a sticky directory accepted); its bytes are wiped once
+         * parsed.
+         */
         public Builder requestKeyFile(Path path) {
             try {
-                byte[] pem = io.github.nnicora.cipheron.internal.client.PinsDir.SafeFiles.readPrivate(path, 64 << 10);
+                byte[] pem = io.github.nnicora.cipheron.internal.client.PinsDir.SafeFiles.readPrivate(path,
+                        "cipheron request key", MAX_REQUEST_KEY_FILE_BYTES);
                 try {
                     return requestKey(readEd25519(pem));
                 } finally {

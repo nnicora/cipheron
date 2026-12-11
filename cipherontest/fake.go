@@ -1654,15 +1654,7 @@ func (s *Server) Encrypt(ctx context.Context, r *cipheronv1.EncryptRequest) (*ci
 	if len(r.GetAssociatedData()) > transport.MaxAssociatedDataLen {
 		return nil, errAssociatedData() // before anything is opened, as cipheron
 	}
-	// Bound to the requester as cipheron binds it (transport.RequestSealInfo): the profile's required request key, or
-	// none when the profile requires none. In two steps, as cipheron opens it: the recipients set up from the private
-	// key, the payload opened after (transport.RequestRecipients).
-	recipients, err := transport.NewRequestRecipients(s.formats, k.hpke, profile, transport.OpEncrypt, tenant, key,
-		r.GetEnc())
-	var pt []byte
-	if err == nil {
-		pt, err = recipients.Open(r.GetSealedPlaintext())
-	}
+	pt, err := s.openRequest(k, profile, transport.OpEncrypt, tenant, key, r.GetEnc(), r.GetSealedPlaintext())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "the sealed plaintext could not be opened")
 	}
@@ -1672,6 +1664,20 @@ func (s *Server) Encrypt(ctx context.Context, r *cipheronv1.EncryptRequest) (*ci
 	ct := s.seal(k, m, profile, tenant, tk, pt, r.GetAssociatedData())
 	return &cipheronv1.EncryptResponse{Ciphertext: ct, ResponseSignature: s.respSig(k, m, profile, transport.OpEncrypt,
 		r.GetRequestNonce(), r.GetAuth(), reqDigest, transport.CiphertextResponseDigest(ct))}, nil
+}
+
+// openRequest opens a request payload — Encrypt's plaintext, Sign's data, an EncryptBatch item's — sealed to k's
+// HPKE key for op, bound to the requester as cipheron binds it (transport.RequestSealInfo): the profile's required
+// request key, or none when the profile requires none. In two steps, as cipheron opens it (its keyring's
+// OpenRequest): the recipients set up from the private key, the payload opened after (transport.RequestRecipients).
+func (s *Server) openRequest(k *profileKeys, profile string, op transport.Operation, tenant string,
+	requester ed25519.PublicKey, enc, sealed []byte,
+) ([]byte, error) {
+	recipients, err := transport.NewRequestRecipients(s.formats, k.hpke, profile, op, tenant, requester, enc)
+	if err != nil {
+		return nil, err
+	}
+	return recipients.Open(sealed)
 }
 
 // Decrypt opens a ciphertext of the fake's and answers the plaintext sealed to the recipient key.
@@ -1848,7 +1854,7 @@ func (s *Server) Sign(_ context.Context, r *cipheronv1.SignRequest) (*cipheronv1
 	if err != nil {
 		return nil, err
 	}
-	data, err := transport.OpenRequestPayload(s.formats, k.hpke, profile, transport.OpSign, tenant, key, r.GetEnc(), r.GetSealedData())
+	data, err := s.openRequest(k, profile, transport.OpSign, tenant, key, r.GetEnc(), r.GetSealedData())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "the sealed data could not be opened")
 	}
